@@ -1,0 +1,1046 @@
+import { Router, type Request, type RequestHandler, type Response } from 'express';
+import { z } from 'zod';
+import { timingSafeEqual } from 'node:crypto';
+import { getPrismaClient } from '../db/prisma.js';
+import type { AppConfig } from '../config/env.js';
+import { normalizeEmailAddress } from '../domain/email.js';
+import { hashPassword, isCommonPassword, isPasswordReused, verifyPassword } from './password.js';
+import { createOtp, createOpaqueToken, hashOpaqueToken, hashOtp, verifyOtp, verifyPkce } from './challenge.js';
+import { sealNotificationPayload } from '../notifications/envelope.js';
+import { createInAppNotification } from '../notifications/user-notification.js';
+import { createNotificationChannels } from '../notifications/provider.js';
+import { createRateLimiter } from './rate-limit.js';
+import { requireAnyRole } from './authorize.js';
+import { PrismaAuthStore } from './store.js';
+import { clearAllAuthenticationCookies, readApplicationSessionToken } from './session.js';
+import { hostEmergencySigningMessage, verifyHostEmergencySignatures } from './host-emergency.js';
+import { closureBlockersChanged, type ClosureBlocker } from './closure.js';
+
+const loginInput = z.object({ identifier: z.string().trim().min(3).max(254), password: z.string().min(1).max(128) }).strict();
+const otpInput = z.object({ challengeId: z.string().min(1), code: z.string().regex(/^\d{6}$/) }).strict();
+const emailVerifyInput = z.object({ token: z.string().min(32).max(128) }).strict();
+const emailCodeVerifyInput = z.object({ challengeId: z.string().min(1).max(64), code: z.string().regex(/^\d{6}$/) }).strict();
+const accountEmailVerifyInput = z.union([emailVerifyInput, emailCodeVerifyInput]);
+const passwordResetRequestInput = z.object({ email: z.string().trim().email().max(254) }).strict();
+const passwordResetInput = z.object({ token: z.string().min(32).max(128), password: z.string().min(12).max(128) }).strict();
+const stepUpInput = z.object({ action: z.enum(['PASSWORD_CHANGE', 'ACCOUNT_CLOSURE', 'CONTACT_CHANGE']), password: z.string().min(1).max(128) }).strict();
+const passwordChangeInput = z.object({ challengeId: z.string().min(1), code: z.string().regex(/^\d{6}$/), currentPassword: z.string().min(1).max(128), newPassword: z.string().min(12).max(128) }).strict();
+const contactChangeInput = z.object({ challengeId: z.string().min(1), code: z.string().regex(/^\d{6}$/), password: z.string().min(1).max(128), email: z.string().trim().email().max(254).optional(), phone: z.string().trim().min(8).max(20).optional() }).strict().refine((value) => Boolean(value.email) !== Boolean(value.phone));
+const phoneContactConfirmInput = z.object({ challengeId: z.string().min(1), code: z.string().regex(/^\d{6}$/) }).strict();
+const closureInput = z.object({ challengeId: z.string().min(1), code: z.string().regex(/^\d{6}$/), password: z.string().min(1).max(128), reason: z.string().trim().max(1000).optional() }).strict();
+const hostEmergencyChallengeInput = z.object({}).strict();
+const hostEmergencyCompleteInput = z.object({
+  challengeId: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  nonce: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  signatures: z.array(z.object({ keyId: z.enum(['OWNER_KEY_1', 'OWNER_KEY_2']), signature: z.string().regex(/^[A-Za-z0-9_-]{86}$/) }).strict()).length(2),
+  newPassword: z.string().min(12).max(128),
+}).strict();
+const logoutApplicationInput = z.enum(['CLIENT', 'SELLER', 'ADMIN']);
+const clientRegistration = z.object({ role: z.literal('CLIENT'), email: z.string().trim().email().max(254), phone: z.string().trim().min(8).max(20), password: z.string().min(12).max(128), name: z.string().trim().min(1).max(120) }).strict();
+const sellerRegistration = z.object({ role: z.literal('SELLER'), email: z.string().trim().email().max(254), phone: z.string().trim().min(8).max(20), password: z.string().min(12).max(128), name: z.string().trim().min(1).max(120), shopName: z.string().trim().min(1).max(160), legalName: z.string().trim().max(500).optional(), businessPhone: z.string().trim().max(40).optional(), businessEmail: z.string().trim().email().max(254).optional(), address: z.string().trim().max(500).optional(), city: z.string().trim().max(120).optional(), governorate: z.string().trim().max(120).optional(), postalCode: z.string().trim().max(20).optional(), description: z.string().trim().max(5000).optional() }).strict();
+const exchangeInput = z.object({ client_id: z.enum(['CLIENT', 'SELLER', 'ADMIN']), redirect_uri: z.string().url(), code: z.string().min(32), code_verifier: z.string().min(43).max(128), state: z.string().min(16).max(256), nonce: z.string().min(16).max(256) }).strict();
+
+function fail(response: import('express').Response, status: number, code: string, message: string) {
+  response.status(status).json({ error: { code, message } });
+}
+
+function clientRedirects(config: AppConfig): Record<string, string[]> {
+  return JSON.parse(config.SSO_REDIRECT_URIS) as Record<string, string[]>;
+}
+
+function setSsoCookie(response: import('express').Response, token: string, config: AppConfig, maxAge = config.SESSION_ABSOLUTE_DAYS * 86_400_000) {
+  response.cookie('talel_sso', token, { httpOnly: true, secure: config.NODE_ENV === 'production', sameSite: 'lax', path: '/api/v1', maxAge });
+}
+
+function readCookie(request: import('express').Request, name: string): string | undefined {
+  for (const part of (request.headers.cookie ?? '').split(';')) {
+    const separator = part.indexOf('=');
+    if (separator < 0 || part.slice(0, separator).trim() !== name) continue;
+    try { return decodeURIComponent(part.slice(separator + 1).trim()); } catch { return undefined; }
+  }
+  return undefined;
+}
+
+function clearAuthenticationCookies(response: import('express').Response, config: AppConfig) {
+  clearAllAuthenticationCookies(response, config.NODE_ENV === 'production');
+}
+
+function deliveryReady(config: AppConfig, channel: 'sms' | 'email') {
+  const providers = createNotificationChannels(config);
+  const configured = channel === 'sms' ? Boolean(config.SMS_DELIVERY_URL && config.SMS_DELIVERY_TOKEN) : Boolean(config.EMAIL_DELIVERY_URL && config.EMAIL_DELIVERY_TOKEN);
+  return { provider: providers[channel], configured: configured && Boolean(config.NOTIFICATION_ENCRYPTION_KEY && config.AUTH_CHALLENGE_SECRET) };
+}
+
+function auditLoginAttempt(
+  prisma: ReturnType<typeof getPrismaClient>,
+  request: Request,
+  action: 'LOGIN_BLOCKED' | 'LOGIN_REJECTED',
+  reason: string,
+  userId?: string,
+) {
+  return prisma.auditEvent.create({ data: {
+    actorId: userId ?? null,
+    action,
+    entityType: userId ? 'User' : 'AuthenticationAttempt',
+    entityId: userId ?? 'unresolved',
+    details: { result: action === 'LOGIN_BLOCKED' ? 'UNAVAILABLE' : 'FAILURE', reason },
+    ipAddress: request.ip,
+    userAgent: request.get('User-Agent'),
+    correlationId: request.get('X-Correlation-Id'),
+  } });
+}
+
+async function recordChallengeFailure(prisma: ReturnType<typeof getPrismaClient>, challengeId: string, now = new Date()): Promise<number | null> {
+  await prisma.authChallenge.updateMany({
+    where: { id: challengeId, status: 'SENT', attempts: { lt: 5 }, expiresAt: { gt: now } },
+    data: { attempts: { increment: 1 } },
+  });
+  const current = await prisma.authChallenge.findUnique({ where: { id: challengeId }, select: { attempts: true, status: true } });
+  if (current?.status === 'SENT' && current.attempts >= 5) {
+    await prisma.authChallenge.updateMany({ where: { id: challengeId, status: 'SENT', attempts: { gte: 5 } }, data: { status: 'LOCKED' } });
+  }
+  return current?.attempts ?? null;
+}
+
+function normalizePhone(value: string): string | null {
+  const normalized = value.replace(/[\s().-]/g, '');
+  return /^\+[1-9]\d{7,14}$/.test(normalized) ? normalized : null;
+}
+
+function queueNotification(tx: any, config: AppConfig, channel: 'sms' | 'email', to: string, template: string, payload: Record<string, unknown>, dedupeKey: string, challengeId?: string) {
+  if (!config.NOTIFICATION_ENCRYPTION_KEY) throw new Error('NOTIFICATION_ENCRYPTION_KEY is not configured.');
+  return tx.notificationOutbox.create({ data: {
+    dedupeKey, channel, recipient: to, template,
+    payload: sealNotificationPayload(payload, config.NOTIFICATION_ENCRYPTION_KEY), ...(challengeId ? { challengeId } : {}),
+  } });
+}
+
+function genericRegistrationChallengeIds(emailVerificationAvailable: boolean) {
+  return {
+    emailChallengeId: createOpaqueToken().slice(0, 24),
+    emailVerificationRequired: true,
+    emailVerificationAvailable,
+  };
+}
+
+export function createCentralAuthRouter(config: AppConfig) {
+  const router = Router();
+  const db = () => config.DATABASE_URL ? getPrismaClient(config.DATABASE_URL) : null;
+  const ipLimiter = createRateLimiter(30, 15 * 60_000);
+  const loginIpLimiter = createRateLimiter(30, 15 * 60_000);
+  const loginIdentity = (request: Request) => {
+    const raw = String((request.body as { identifier?: unknown } | undefined)?.identifier ?? 'invalid').trim();
+    return raw.includes('@') ? normalizeEmailAddress(raw) : normalizePhone(raw) ?? raw.toLowerCase();
+  };
+  const loginIdentifierLimiter = createRateLimiter(10, 15 * 60_000, (request) => `${request.ip ?? request.socket.remoteAddress ?? 'unknown'}:${hashOpaqueToken(loginIdentity(request))}`);
+  const loginPhoneLimiterCore = createRateLimiter(10, 15 * 60_000, (request) => `${request.ip ?? request.socket.remoteAddress ?? 'unknown'}:${hashOpaqueToken(normalizePhone(String((request.body as { identifier?: unknown } | undefined)?.identifier ?? '')) ?? 'invalid-phone')}`);
+  const loginPhoneLimiter: RequestHandler = (request, response, next) => {
+    const identifier = String((request.body as { identifier?: unknown } | undefined)?.identifier ?? '');
+    if (identifier.includes('@') || !normalizePhone(identifier)) { next(); return; }
+    loginPhoneLimiterCore(request, response, next);
+  };
+  const loginDeviceLimiter = createRateLimiter(30, 15 * 60_000, (request) => {
+    const deviceToken = readCookie(request, 'talel_device') ?? 'new-device';
+    const userAgent = request.get('User-Agent') ?? 'unknown-device';
+    return hashOpaqueToken(`${request.ip ?? request.socket.remoteAddress ?? 'unknown'}\n${hashOpaqueToken(deviceToken)}\n${userAgent.slice(0, 256)}`);
+  });
+  const hostEmergencyLimiter = createRateLimiter(5, 60 * 60_000);
+  const authenticatedAccount: RequestHandler = async (request: Request, response: Response, next) => {
+    const prisma = db(); const token = readCookie(request, 'talel_sso'); const now = new Date();
+    if (!token) { fail(response, 401, 'AUTHENTICATION_REQUIRED', 'Sign in to manage account security.'); return; }
+    if (!prisma) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Account security is temporarily unavailable.'); return; }
+    try {
+      const sso = await prisma.ssoSession.findFirst({ where: {
+        tokenHash: hashOpaqueToken(token), revokedAt: null, expiresAt: { gt: now },
+        OR: [{ absoluteExpiresAt: null }, { absoluteExpiresAt: { gt: now } }],
+        lastActivityAt: { gt: new Date(now.getTime() - config.SESSION_INACTIVITY_DAYS * 86_400_000) },
+        user: { isActive: true, identityStatus: 'ACTIVE' },
+      }, include: { user: { include: { roles: true } } } });
+      if (!sso) { fail(response, 401, 'INVALID_SESSION', 'Your central session is no longer valid.'); return; }
+      const roles = sso.user.roles.map(({ role }) => role);
+      if (roles.length !== 1) { fail(response, 403, 'ROLE_REQUIRED', 'This identity cannot manage account security.'); return; }
+      request.auth = { userId: sso.userId, roles };
+      next();
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Account security is temporarily unavailable.'); }
+  };
+  const hostOnly = requireAnyRole(config, ['HOST']);
+  const anyWorkspaceRole = requireAnyRole(config, ['CLIENT', 'SELLER', 'HOST']);
+  const stepUpUserLimiter = createRateLimiter(5, 60 * 60_000, (request) => request.auth?.userId ?? request.ip ?? 'unknown');
+
+  router.post('/central/host-emergency/challenge', hostEmergencyLimiter, async (request, response) => {
+    const parsed = hostEmergencyChallengeInput.safeParse(request.body ?? {});
+    if (!parsed.success) { fail(response, 400, 'VALIDATION_ERROR', 'The recovery request is invalid.'); return; }
+    const prisma = db();
+    if (!prisma || !config.HOST_EMERGENCY_PUBLIC_KEY_1 || !config.HOST_EMERGENCY_PUBLIC_KEY_2) { fail(response, 503, 'HOST_RECOVERY_UNAVAILABLE', 'Emergency Host recovery is unavailable.'); return; }
+    try {
+      const hosts = await prisma.userRoleAssignment.findMany({ where: { role: 'HOST' }, take: 2, select: { userId: true } });
+      if (hosts.length !== 1) { fail(response, 503, 'HOST_RECOVERY_UNAVAILABLE', 'Emergency Host recovery is unavailable.'); return; }
+      const host = await prisma.user.findUnique({ where: { id: hosts[0]!.userId }, select: { id: true, identityStatus: true } });
+      if (!host || host.identityStatus === 'CLOSED') { fail(response, 503, 'HOST_RECOVERY_UNAVAILABLE', 'Emergency Host recovery is unavailable.'); return; }
+      const challengeId = createOpaqueToken();
+      const nonce = createOpaqueToken();
+      const expiresAt = new Date(Date.now() + 10 * 60_000);
+      const signingMessage = hostEmergencySigningMessage(challengeId, nonce, expiresAt);
+      await prisma.$transaction(async (tx) => {
+        await tx.hostEmergencyChallenge.updateMany({ where: { userId: host.id, status: 'PENDING' }, data: { status: 'EXPIRED' } });
+        await tx.hostEmergencyChallenge.create({ data: {
+          id: challengeId, userId: host.id, nonceHash: hashOpaqueToken(nonce), status: 'PENDING', expiresAt,
+          ipAddress: request.ip, userAgent: request.get('User-Agent'),
+        } });
+        await tx.auditEvent.create({ data: {
+          actorId: null, action: 'HOST_EMERGENCY_CHALLENGE_ISSUED', entityType: 'HostEmergencyChallenge', entityId: challengeId,
+          details: { targetUserId: host.id, expiresAt: expiresAt.toISOString() }, ipAddress: request.ip,
+          userAgent: request.get('User-Agent'), correlationId: request.get('X-Correlation-Id'),
+        } });
+      }, { isolationLevel: 'Serializable' });
+      response.set('Cache-Control', 'no-store');
+      response.status(201).json({ data: { challengeId, nonce, expiresAt: expiresAt.toISOString(), signingMessage, requiredKeyIds: ['OWNER_KEY_1', 'OWNER_KEY_2'] } });
+    } catch { fail(response, 503, 'HOST_RECOVERY_UNAVAILABLE', 'Emergency Host recovery is unavailable.'); }
+  });
+
+  router.post('/central/host-emergency/complete', hostEmergencyLimiter, async (request, response) => {
+    const parsed = hostEmergencyCompleteInput.safeParse(request.body);
+    if (!parsed.success) { fail(response, 400, 'VALIDATION_ERROR', 'The recovery request is invalid.'); return; }
+    if (isCommonPassword(parsed.data.newPassword)) { fail(response, 400, 'WEAK_PASSWORD', 'Choose a less common password.'); return; }
+    const prisma = db();
+    if (!prisma || !config.HOST_EMERGENCY_PUBLIC_KEY_1 || !config.HOST_EMERGENCY_PUBLIC_KEY_2) { fail(response, 503, 'HOST_RECOVERY_UNAVAILABLE', 'Emergency Host recovery is unavailable.'); return; }
+    try {
+      const now = new Date();
+      const challenge = await prisma.hostEmergencyChallenge.findUnique({ where: { id: parsed.data.challengeId }, include: { user: { include: { credential: true, roles: true } } } });
+      if (challenge?.status === 'PENDING' && challenge.expiresAt <= now) {
+        await prisma.hostEmergencyChallenge.updateMany({ where: { id: challenge.id, status: 'PENDING', expiresAt: { lte: now } }, data: { status: 'EXPIRED' } });
+      }
+      if (!challenge || challenge.status !== 'PENDING' || challenge.expiresAt <= now || challenge.attempts >= 5 || challenge.user.roles.length !== 1 || challenge.user.roles[0]?.role !== 'HOST' || !challenge.user.credential || challenge.user.identityStatus === 'CLOSED') {
+        fail(response, 400, 'HOST_RECOVERY_INVALID', 'The recovery proof is invalid or expired.'); return;
+      }
+      const suppliedNonceHash = Buffer.from(hashOpaqueToken(parsed.data.nonce), 'hex');
+      const expectedNonceHash = Buffer.from(challenge.nonceHash, 'hex');
+      const nonceMatches = expectedNonceHash.length === suppliedNonceHash.length && timingSafeEqual(expectedNonceHash, suppliedNonceHash);
+      const expectedMessage = hostEmergencySigningMessage(challenge.id, parsed.data.nonce, challenge.expiresAt);
+      const signaturesValid = verifyHostEmergencySignatures(config, expectedMessage, parsed.data.signatures);
+      if (!nonceMatches || !signaturesValid) {
+        await prisma.$transaction(async (tx) => {
+          const incremented = await tx.hostEmergencyChallenge.updateMany({ where: { id: challenge.id, status: 'PENDING', attempts: { lt: 5 }, expiresAt: { gt: now } }, data: { attempts: { increment: 1 } } });
+          if (!incremented.count) return;
+          const updated = await tx.hostEmergencyChallenge.findUnique({ where: { id: challenge.id }, select: { attempts: true } });
+          if (updated && updated.attempts >= 5) await tx.hostEmergencyChallenge.updateMany({ where: { id: challenge.id, status: 'PENDING', attempts: { gte: 5 } }, data: { status: 'LOCKED' } });
+          await tx.auditEvent.create({ data: { actorId: null, action: 'HOST_EMERGENCY_PROOF_REJECTED', entityType: 'HostEmergencyChallenge', entityId: challenge.id, details: { attempt: updated?.attempts ?? challenge.attempts + 1 }, ipAddress: request.ip, userAgent: request.get('User-Agent'), correlationId: request.get('X-Correlation-Id') } });
+        });
+        fail(response, 400, 'HOST_RECOVERY_INVALID', 'The recovery proof is invalid or expired.'); return;
+      }
+      const recent = await prisma.passwordHistory.findMany({ where: { userId: challenge.userId }, orderBy: { createdAt: 'desc' }, take: 10, select: { passwordHash: true } });
+      if (await isPasswordReused(parsed.data.newPassword, [challenge.user.credential.passwordHash, ...recent.map(({ passwordHash }) => passwordHash)])) { fail(response, 400, 'PASSWORD_REUSED', 'Choose a password that has not been used recently.'); return; }
+      const passwordHash = await hashPassword(parsed.data.newPassword);
+      const recovered = await prisma.$transaction(async (tx) => {
+        const hostRows = await tx.userRoleAssignment.findMany({ where: { role: 'HOST' }, take: 2, select: { userId: true } });
+        if (hostRows.length !== 1 || hostRows[0]!.userId !== challenge.userId) return false;
+        const consumed = await tx.hostEmergencyChallenge.updateMany({ where: { id: challenge.id, userId: challenge.userId, nonceHash: challenge.nonceHash, status: 'PENDING', expiresAt: { gt: now }, attempts: { lt: 5 } }, data: { status: 'CONSUMED', consumedAt: now } });
+        if (!consumed.count) return false;
+        const credentialUpdated = await tx.userCredential.updateMany({ where: { userId: challenge.userId, passwordHash: challenge.user.credential!.passwordHash }, data: { passwordHash, changedAt: now } });
+        if (!credentialUpdated.count) throw new Error('HOST_CREDENTIAL_CHANGED_DURING_RECOVERY');
+        await tx.passwordHistory.create({ data: { userId: challenge.userId, passwordHash: challenge.user.credential!.passwordHash } });
+        const keep = await tx.passwordHistory.findMany({ where: { userId: challenge.userId }, orderBy: { createdAt: 'desc' }, take: 10, select: { id: true } });
+        await tx.passwordHistory.deleteMany({ where: { userId: challenge.userId, id: { notIn: keep.map(({ id }) => id) } } });
+        await tx.session.updateMany({ where: { userId: challenge.userId, revokedAt: null }, data: { revokedAt: now } });
+        await tx.ssoSession.updateMany({ where: { userId: challenge.userId, revokedAt: null }, data: { revokedAt: now } });
+        await tx.device.updateMany({ where: { userId: challenge.userId, revokedAt: null }, data: { revokedAt: now } });
+        await tx.authChallenge.updateMany({ where: { userId: challenge.userId, status: { in: ['CREATED', 'SENT', 'VERIFIED'] } }, data: { status: 'EXPIRED' } });
+        await tx.hostEmergencyChallenge.updateMany({ where: { userId: challenge.userId, id: { not: challenge.id }, status: 'PENDING' }, data: { status: 'EXPIRED' } });
+        await tx.auditEvent.create({ data: {
+          actorId: null, action: 'HOST_EMERGENCY_RECOVERY_COMPLETED', entityType: 'User', entityId: challenge.userId,
+          details: { actorType: 'PROJECT_OWNER_2_OF_2', keyIds: ['OWNER_KEY_1', 'OWNER_KEY_2'], challengeId: challenge.id, sessionsAndChallengesRevoked: true },
+          ipAddress: request.ip, userAgent: request.get('User-Agent'), correlationId: request.get('X-Correlation-Id'),
+        } });
+        if (challenge.user.emailVerifiedAt && deliveryReady(config, 'email').configured) await queueNotification(tx, config, 'email', challenge.user.emailNormalized, 'HOST_EMERGENCY_RECOVERY_COMPLETED', { occurredAt: now.toISOString() }, `host-emergency-email:${challenge.id}`);
+        if (challenge.user.phoneVerifiedAt && challenge.user.phoneNormalized && deliveryReady(config, 'sms').configured) await queueNotification(tx, config, 'sms', challenge.user.phoneNormalized, 'HOST_EMERGENCY_RECOVERY_COMPLETED', { occurredAt: now.toISOString() }, `host-emergency-sms:${challenge.id}`);
+        return true;
+      }, { isolationLevel: 'Serializable' });
+      if (!recovered) { fail(response, 400, 'HOST_RECOVERY_INVALID', 'The recovery proof is invalid or expired.'); return; }
+      clearAuthenticationCookies(response, config);
+      response.set('Cache-Control', 'no-store');
+      response.status(200).json({ data: { passwordReset: true, sessionsRevoked: true, signInRequired: true, message: 'Host credentials were reset. Sign in with the new password.' } });
+    } catch { fail(response, 503, 'HOST_RECOVERY_UNAVAILABLE', 'Emergency Host recovery is unavailable.'); }
+  });
+
+  router.get('/central/capabilities', (_request, response) => {
+    response.status(200).json({ data: {
+      smsConfigured: deliveryReady(config, 'sms').configured && Boolean(config.AUTH_CHALLENGE_SECRET && config.NOTIFICATION_ENCRYPTION_KEY),
+      emailConfigured: deliveryReady(config, 'email').configured && Boolean(config.NOTIFICATION_ENCRYPTION_KEY),
+    } });
+  });
+
+  router.get('/central/session', authenticatedAccount, async (request, response) => {
+    response.status(200).json({ data: { authenticated: true, userId: request.auth!.userId, roles: request.auth!.roles } });
+  });
+
+  router.post('/central/activity', authenticatedAccount, async (request, response) => {
+    const prisma = db(); const token = readCookie(request, 'talel_sso'); const now = new Date();
+    if (!prisma || !token) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Session activity could not be recorded.'); return; }
+    try {
+      const session = await prisma.ssoSession.findFirst({ where: {
+        tokenHash: hashOpaqueToken(token), userId: request.auth!.userId, revokedAt: null, expiresAt: { gt: now },
+        OR: [{ absoluteExpiresAt: null }, { absoluteExpiresAt: { gt: now } }],
+        lastActivityAt: { gt: new Date(now.getTime() - config.SESSION_INACTIVITY_DAYS * 86_400_000) },
+        user: { isActive: true, identityStatus: 'ACTIVE' },
+      }, select: { id: true, createdAt: true, absoluteExpiresAt: true } });
+      if (!session) { fail(response, 401, 'INVALID_SESSION', 'Your central session is no longer valid.'); return; }
+      const absoluteExpiresAt = session.absoluteExpiresAt ?? new Date(session.createdAt.getTime() + config.SESSION_ABSOLUTE_DAYS * 86_400_000);
+      const expiresAt = new Date(Math.min(absoluteExpiresAt.getTime(), now.getTime() + config.SESSION_INACTIVITY_DAYS * 86_400_000));
+      const touched = await prisma.ssoSession.updateMany({ where: {
+        id: session.id, userId: request.auth!.userId, tokenHash: hashOpaqueToken(token), revokedAt: null, expiresAt: { gt: now },
+        OR: [{ absoluteExpiresAt: null }, { absoluteExpiresAt: { gt: now } }],
+        lastActivityAt: { gt: new Date(now.getTime() - config.SESSION_INACTIVITY_DAYS * 86_400_000) },
+        user: { isActive: true, identityStatus: 'ACTIVE' },
+      }, data: { lastActivityAt: now, expiresAt } });
+      if (!touched.count) { fail(response, 401, 'INVALID_SESSION', 'Your central session is no longer valid.'); return; }
+      setSsoCookie(response, token, config, Math.max(0, absoluteExpiresAt.getTime() - now.getTime()));
+      response.status(204).end();
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Session activity could not be recorded.'); }
+  });
+
+  router.post('/sessions/activity', anyWorkspaceRole, async (request, response) => {
+    const prisma = db(); const roles = request.auth?.roles ?? [];
+    if (!prisma) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Session activity could not be recorded.'); return; }
+    if (roles.length !== 1) { fail(response, 403, 'ROLE_REQUIRED', 'This identity cannot refresh a workspace session.'); return; }
+    const role = roles[0]!;
+    const application = role === 'HOST' ? 'ADMIN' : role;
+    const token = readApplicationSessionToken(request, application);
+    if (!token) { fail(response, 401, 'INVALID_SESSION', 'Your workspace session is no longer valid.'); return; }
+    try {
+      const now = new Date();
+      const store = new PrismaAuthStore(prisma, config.SESSION_INACTIVITY_DAYS, config.SESSION_ABSOLUTE_DAYS);
+      const touched = await store.touchSession(hashOpaqueToken(token), now, application);
+      if (!touched) { fail(response, 401, 'INVALID_SESSION', 'Your workspace session is no longer valid.'); return; }
+      response.cookie(`talel_${application.toLowerCase()}_session`, token, {
+        httpOnly: true, secure: config.NODE_ENV === 'production', sameSite: 'lax', path: '/api/v1',
+        maxAge: config.SESSION_INACTIVITY_DAYS * 86_400_000,
+      });
+      response.status(204).end();
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Session activity could not be recorded.'); }
+  });
+
+  router.post('/central/register', ipLimiter, async (request, response) => {
+    const role = request.body?.role;
+    const parsed = (role === 'CLIENT' ? clientRegistration : role === 'SELLER' ? sellerRegistration : null)?.safeParse(request.body);
+    if (!parsed?.success) { fail(response, 400, 'VALIDATION_ERROR', 'Registration details are invalid.'); return; }
+    if (isCommonPassword(parsed.data.password)) { fail(response, 400, 'WEAK_PASSWORD', 'Choose a less common password.'); return; }
+    const phoneNormalized = normalizePhone(parsed.data.phone);
+    if (!phoneNormalized) { fail(response, 400, 'INVALID_PHONE', 'Enter a phone number in international format.'); return; }
+    const emailVerificationAvailable = deliveryReady(config, 'email').configured && Boolean(config.NOTIFICATION_ENCRYPTION_KEY);
+    const prisma = db();
+    if (!prisma) { fail(response, 503, 'DATABASE_NOT_CONFIGURED', 'Registration is temporarily unavailable.'); return; }
+    try {
+      const passwordHash = await hashPassword(parsed.data.password);
+      const emailChallengeId = createOpaqueToken().slice(0, 24);
+      const emailCode = emailVerificationAvailable ? createOtp() : undefined;
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60_000);
+      await prisma.$transaction(async (tx) => {
+        const reserved = await tx.reservedIdentifier.findFirst({ where: { normalized: { in: [normalizeEmailAddress(parsed.data.email), phoneNormalized] }, releaseAt: { gt: now } }, select: { id: true } });
+        if (reserved) throw Object.assign(new Error('IDENTIFIER_RESERVED'), { code: 'P2002' });
+        const base = {
+          email: parsed.data.email.trim(), emailNormalized: normalizeEmailAddress(parsed.data.email), phone: parsed.data.phone.trim(), phoneNormalized: null,
+          identityStatus: 'PENDING_VERIFICATION' as const, pendingExpiresAt: expiresAt,
+          roles: { create: { role: parsed.data.role } }, credential: { create: { passwordHash } },
+        };
+        const created = parsed.data.role === 'CLIENT'
+          ? await tx.user.create({ data: { ...base, clientProfile: { create: { name: parsed.data.name.trim(), phone: parsed.data.phone.trim() } } }, select: { id: true } })
+          : await tx.user.create({ data: { ...base, sellerProfile: { create: {
+            name: parsed.data.name.trim(), shopName: parsed.data.shopName.trim(), ...(parsed.data.legalName ? { legalName: parsed.data.legalName } : {}),
+            verificationStatus: 'APPROVED',
+            ...(parsed.data.businessPhone ? { businessPhone: parsed.data.businessPhone } : {}), ...(parsed.data.businessEmail ? { businessEmail: parsed.data.businessEmail } : {}),
+            ...(parsed.data.address ? { address: parsed.data.address } : {}), ...(parsed.data.city ? { city: parsed.data.city } : {}),
+            ...(parsed.data.postalCode ? { postalCode: parsed.data.postalCode } : {}), ...(parsed.data.description ? { description: parsed.data.description } : {}),
+          } } }, select: { id: true } });
+        await tx.authChallenge.create({ data: {
+          id: emailChallengeId, userId: created.id, purpose: 'VERIFY_EMAIL', status: 'CREATED',
+          identifier: normalizeEmailAddress(parsed.data.email),
+          ...(emailCode && config.AUTH_CHALLENGE_SECRET ? { codeHash: hashOtp(emailChallengeId, emailCode, config.AUTH_CHALLENGE_SECRET) } : {}),
+          expiresAt, resendWindowStartedAt: now,
+        } });
+        if (emailVerificationAvailable) {
+          await queueNotification(tx, config, 'email', normalizeEmailAddress(parsed.data.email), 'VERIFY_EMAIL', { code: emailCode! }, `verify-email:${emailChallengeId}`, emailChallengeId);
+        }
+        await tx.auditEvent.create({ data: { actorId: created.id, action: 'IDENTITY_REGISTERED', entityType: 'User', entityId: created.id, ipAddress: request.ip, userAgent: request.get('User-Agent'), correlationId: request.get('X-Correlation-Id') } });
+      }, { isolationLevel: 'Serializable' });
+      response.status(202).json({ data: {
+        status: 'PENDING_VERIFICATION',
+        message: 'If these details can be registered, the account will be created pending email activation.',
+        emailChallengeId,
+        emailVerificationRequired: true,
+        emailVerificationAvailable,
+      } });
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'P2002') {
+        response.status(202).json({ data: {
+          status: 'PENDING_VERIFICATION',
+          message: 'If these details can be registered, the account will be created pending email activation.',
+          ...genericRegistrationChallengeIds(emailVerificationAvailable),
+        } }); return;
+      }
+      fail(response, 503, 'REGISTRATION_UNAVAILABLE', 'Registration is temporarily unavailable.');
+    }
+  });
+
+  router.post('/central/verify-email', ipLimiter, async (request, response) => {
+    const parsed = accountEmailVerifyInput.safeParse(request.body);
+    const prisma = db();
+    if (!parsed.success || !prisma) { fail(response, parsed.success ? 503 : 400, parsed.success ? 'AUTH_UNAVAILABLE' : 'VALIDATION_ERROR', 'Email verification is unavailable or invalid.'); return; }
+    try {
+      const challenge = 'code' in parsed.data
+        ? await prisma.authChallenge.findUnique({ where: { id: parsed.data.challengeId } })
+        : await prisma.authChallenge.findUnique({ where: { tokenHash: hashOpaqueToken(parsed.data.token) } });
+      const now = new Date();
+      const codeValid = !('code' in parsed.data) || Boolean(config.AUTH_CHALLENGE_SECRET && challenge?.codeHash && verifyOtp(challenge.id, parsed.data.code, challenge.codeHash, config.AUTH_CHALLENGE_SECRET));
+      if (!challenge || challenge.purpose !== 'VERIFY_EMAIL' || challenge.status !== 'SENT' || challenge.expiresAt <= now || !challenge.userId || !codeValid || ('code' in parsed.data && challenge.attempts >= 5)) {
+        if ('code' in parsed.data && challenge?.purpose === 'VERIFY_EMAIL' && challenge.codeHash && challenge.status === 'SENT' && challenge.attempts < 5) await recordChallengeFailure(prisma, challenge.id, now);
+        fail(response, 400, 'VERIFICATION_INVALID', 'The email verification code or link is invalid or expired.'); return;
+      }
+      await prisma.$transaction(async (tx) => {
+        const consumed = await tx.authChallenge.updateMany({ where: { id: challenge.id, status: 'SENT', expiresAt: { gt: now }, consumedAt: null, attempts: { lt: 5 } }, data: { status: 'CONSUMED', verifiedAt: now, consumedAt: now } });
+        if (!consumed.count) throw new Error('CHALLENGE_ALREADY_USED');
+        const user = await tx.user.update({ where: { id: challenge.userId! }, data: { emailVerifiedAt: now }, select: { identityStatus: true } });
+        if (user.identityStatus === 'PENDING_VERIFICATION') await tx.user.update({ where: { id: challenge.userId! }, data: { identityStatus: 'ACTIVE', pendingExpiresAt: null } });
+        await tx.auditEvent.create({ data: { actorId: challenge.userId, action: 'EMAIL_VERIFIED', entityType: 'User', entityId: challenge.userId! } });
+      });
+      response.status(200).json({ data: { verified: true } });
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Email verification is temporarily unavailable.'); }
+  });
+
+  router.post('/central/password/forgot', ipLimiter, async (request, response) => {
+    const parsed = passwordResetRequestInput.safeParse(request.body);
+    const prisma = db();
+    if (!parsed.success) { fail(response, 400, 'VALIDATION_ERROR', 'Enter a valid email address.'); return; }
+    // Always return the same response. Missing providers or accounts do not disclose account existence.
+    if (prisma && deliveryReady(config, 'email').configured && config.NOTIFICATION_ENCRYPTION_KEY) {
+      try {
+        const user = await prisma.user.findUnique({ where: { emailNormalized: normalizeEmailAddress(parsed.data.email) }, select: { id: true, emailNormalized: true, identityStatus: true } });
+        if (user && user.identityStatus !== 'CLOSED') {
+          const token = createOpaqueToken(); const id = createOpaqueToken().slice(0, 24); const now = new Date();
+          const expiresAt = new Date(now.getTime() + 30 * 60_000);
+          await prisma.$transaction(async (tx) => {
+            await tx.authChallenge.updateMany({ where: { userId: user.id, purpose: 'PASSWORD_RESET', status: { in: ['CREATED', 'SENT'] } }, data: { status: 'EXPIRED' } });
+            await tx.authChallenge.create({ data: { id, userId: user.id, purpose: 'PASSWORD_RESET', status: 'CREATED', identifier: user.emailNormalized, tokenHash: hashOpaqueToken(token), expiresAt, resendWindowStartedAt: now } });
+            await queueNotification(tx, config, 'email', user.emailNormalized, 'PASSWORD_RESET', { url: `${config.AUTH_APP_URL}/reset-password?token=${encodeURIComponent(token)}` }, `password-reset:${id}`, id);
+            await tx.auditEvent.create({ data: { actorId: user.id, action: 'PASSWORD_RESET_REQUESTED', entityType: 'User', entityId: user.id, ipAddress: request.ip, userAgent: request.get('User-Agent'), correlationId: request.get('X-Correlation-Id') } });
+          });
+        }
+      } catch { /* Keep the response indistinguishable for known and unknown accounts. */ }
+    }
+    response.status(202).json({ data: { accepted: true, message: 'If an eligible account exists, reset instructions will be sent.' } });
+  });
+
+  router.post('/central/password/reset', ipLimiter, async (request, response) => {
+    const parsed = passwordResetInput.safeParse(request.body); const prisma = db();
+    if (!parsed.success) { fail(response, 400, 'VALIDATION_ERROR', 'The reset request is invalid.'); return; }
+    if (isCommonPassword(parsed.data.password)) { fail(response, 400, 'WEAK_PASSWORD', 'Choose a less common password.'); return; }
+    if (!prisma) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Password reset is temporarily unavailable.'); return; }
+    try {
+      const now = new Date();
+      const challenge = await prisma.authChallenge.findUnique({ where: { tokenHash: hashOpaqueToken(parsed.data.token) }, include: { user: { include: { credential: true } } } });
+      if (!challenge || challenge.purpose !== 'PASSWORD_RESET' || challenge.status !== 'SENT' || challenge.expiresAt <= now || !challenge.user?.credential || ['CLOSED', 'SUSPENDED'].includes(challenge.user.identityStatus)) { fail(response, 400, 'RESET_INVALID', 'The reset link is invalid or expired.'); return; }
+      const recent = await prisma.passwordHistory.findMany({ where: { userId: challenge.userId! }, orderBy: { createdAt: 'desc' }, take: 10, select: { passwordHash: true } });
+      if (await isPasswordReused(parsed.data.password, [challenge.user!.credential!.passwordHash, ...recent.map(({ passwordHash }) => passwordHash)])) { fail(response, 400, 'PASSWORD_REUSED', 'Choose a password that has not been used recently.'); return; }
+      const passwordHash = await hashPassword(parsed.data.password);
+      await prisma.$transaction(async (tx) => {
+        const consumed = await tx.authChallenge.updateMany({ where: { id: challenge.id, status: 'SENT', consumedAt: null, expiresAt: { gt: now } }, data: { status: 'CONSUMED', consumedAt: now, verifiedAt: now } });
+        if (!consumed.count) throw new Error('RESET_ALREADY_USED');
+        await tx.passwordHistory.create({ data: { userId: challenge.userId!, passwordHash: challenge.user!.credential!.passwordHash } });
+        await tx.passwordHistory.deleteMany({ where: { userId: challenge.userId!, id: { notIn: (await tx.passwordHistory.findMany({ where: { userId: challenge.userId! }, orderBy: { createdAt: 'desc' }, take: 10, select: { id: true } })).map(({ id }) => id) } } });
+        await tx.userCredential.update({ where: { userId: challenge.userId! }, data: { passwordHash, changedAt: now } });
+        await tx.session.updateMany({ where: { userId: challenge.userId!, revokedAt: null }, data: { revokedAt: now } });
+        await tx.ssoSession.updateMany({ where: { userId: challenge.userId!, revokedAt: null }, data: { revokedAt: now } });
+        await tx.authChallenge.updateMany({ where: { userId: challenge.userId!, id: { not: challenge.id }, status: { in: ['CREATED', 'SENT'] } }, data: { status: 'EXPIRED' } });
+        await tx.auditEvent.create({ data: { actorId: challenge.userId, action: 'PASSWORD_RESET_COMPLETED', entityType: 'User', entityId: challenge.userId!, ipAddress: request.ip, userAgent: request.get('User-Agent'), correlationId: request.get('X-Correlation-Id') } });
+        await queueNotification(tx, config, 'email', challenge.user!.emailNormalized, 'PASSWORD_RESET_COMPLETED', { occurredAt: now.toISOString() }, `password-reset-completed:${challenge.id}`);
+      }, { isolationLevel: 'Serializable' });
+      clearAuthenticationCookies(response, config);
+      response.status(200).json({ data: { reset: true, message: 'Password updated. Sign in again with your new password.' } });
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Password reset is temporarily unavailable.'); }
+  });
+
+  router.post('/central/challenges/:challengeId/resend', ipLimiter, async (request, response) => {
+    const challengeId = Array.isArray(request.params.challengeId) ? request.params.challengeId[0] : request.params.challengeId;
+    const prisma = db();
+    if (!prisma) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Verification is temporarily unavailable.'); return; }
+    try {
+      const challenge = await prisma.authChallenge.findUnique({ where: { id: challengeId }, include: { user: { select: { id: true, emailNormalized: true, emailVerifiedAt: true, pendingExpiresAt: true, identityStatus: true, isActive: true } } } });
+      // Keep the response generic for unknown, expired, or exhausted challenges.
+      const emailContactChange = challenge?.purpose === 'CONTACT_CHANGE' && challenge.actionScope === 'EMAIL';
+      const emailPhoneChange = challenge?.purpose === 'CONTACT_CHANGE' && challenge.actionScope === 'PHONE';
+      const emailVerification = challenge?.purpose === 'VERIFY_EMAIL';
+      if (!challenge || !challenge.user || !(emailVerification || emailContactChange || emailPhoneChange) || !['SENT', 'CREATED', 'DELIVERY_FAILED'].includes(challenge.status) || !challenge.user.isActive || ['CLOSED', 'SUSPENDED', 'RESTRICTED'].includes(challenge.user.identityStatus) || (challenge.user.pendingExpiresAt && challenge.user.pendingExpiresAt <= new Date()) || (emailVerification && challenge.user.emailVerifiedAt)) {
+        response.status(202).json({ data: { accepted: true } }); return;
+      }
+      const channel = 'email';
+      const ready = deliveryReady(config, channel);
+      if (!ready.configured || !config.NOTIFICATION_ENCRYPTION_KEY || !config.AUTH_CHALLENGE_SECRET) { response.status(202).json({ data: { accepted: true } }); return; }
+      const now = new Date();
+      const windowStart = new Date(now.getTime() - 60 * 60_000);
+      const lastQueuedNotification = await prisma.notificationOutbox.findFirst({ where: { challengeId: challenge.id }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } });
+      const lastDeliveryRequestAt = Math.max(challenge.lastSentAt?.getTime() ?? 0, lastQueuedNotification?.createdAt?.getTime() ?? 0);
+      if (lastDeliveryRequestAt > now.getTime() - 60_000) { response.status(202).json({ data: { accepted: true } }); return; }
+      const resendWindowExpired = !challenge.resendWindowStartedAt || challenge.resendWindowStartedAt < windowStart;
+      if (!resendWindowExpired && challenge.resendCount >= 5) { response.status(202).json({ data: { accepted: true } }); return; }
+      const nextCode = createOtp();
+      const dedupeKey = `challenge-resend:${challenge.id}:${hashOpaqueToken(nextCode)}`;
+      const expiresAt = challenge.user.pendingExpiresAt ?? new Date(now.getTime() + 5 * 60_000);
+      const template = emailPhoneChange ? 'CONTACT_CHANGE_PHONE' : emailContactChange ? 'CONTACT_CHANGE_EMAIL' : challenge.purpose;
+      await prisma.$transaction(async (tx) => {
+        const changed = await tx.authChallenge.updateMany({ where: {
+          id: challenge.id,
+          status: challenge.status,
+          lastSentAt: challenge.lastSentAt,
+          resendCount: challenge.resendCount,
+          resendWindowStartedAt: challenge.resendWindowStartedAt,
+          attempts: challenge.attempts,
+        }, data: {
+          status: 'CREATED', attempts: 0, resendCount: resendWindowExpired ? 1 : { increment: 1 }, ...(resendWindowExpired ? { resendWindowStartedAt: now } : {}),
+          expiresAt,
+          tokenHash: null,
+          codeHash: hashOtp(challenge.id, nextCode, config.AUTH_CHALLENGE_SECRET!),
+        } });
+        if (!changed.count) throw new Error('CHALLENGE_CHANGED');
+        const recipient = emailPhoneChange ? challenge.user.emailNormalized : challenge.identifier;
+        if (!recipient) throw new Error('VERIFICATION_RECIPIENT_MISSING');
+        await queueNotification(tx, config, channel, recipient, template, { code: nextCode }, dedupeKey, challenge.id);
+      }, { isolationLevel: 'Serializable' });
+      response.status(202).json({ data: { accepted: true } });
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Verification is temporarily unavailable.'); }
+  });
+
+  router.post('/central/login', loginIpLimiter, loginDeviceLimiter, loginPhoneLimiter, loginIdentifierLimiter, async (request, response) => {
+    const parsed = loginInput.safeParse(request.body);
+    if (!parsed.success) { fail(response, 400, 'VALIDATION_ERROR', 'Sign-in details are invalid.'); return; }
+    const prisma = db();
+    if (!prisma) { fail(response, 503, 'DATABASE_NOT_CONFIGURED', 'Sign-in is temporarily unavailable.'); return; }
+    try {
+      const raw = parsed.data.identifier;
+      const emailLike = raw.includes('@');
+      const phone = raw.replace(/[\s().-]/g, '');
+      const user = await prisma.user.findFirst({
+        where: emailLike ? { emailNormalized: normalizeEmailAddress(raw) } : { phoneNormalized: phone },
+        include: { credential: true, roles: true },
+      });
+      const passwordOk = await verifyPassword(parsed.data.password, user?.credential?.passwordHash ?? await hashPassword('invalid-account-dummy-password'));
+      if (!user || !user.isActive || ['RESTRICTED', 'SUSPENDED', 'CLOSED'].includes(user.identityStatus) || !user.credential || !passwordOk) {
+        await auditLoginAttempt(prisma, request, 'LOGIN_REJECTED', 'INVALID_CREDENTIALS', user?.id);
+        fail(response, 401, 'INVALID_CREDENTIALS', 'Identifier or password is incorrect.'); return;
+      }
+      if (user.emailVerifiedAt && user.identityStatus === 'PENDING_VERIFICATION') {
+        await prisma.user.update({ where: { id: user.id }, data: { identityStatus: 'ACTIVE', pendingExpiresAt: null } });
+      }
+      if (!user.emailVerifiedAt) {
+        const now = new Date();
+        const pendingExpiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60_000);
+        const challengeIds = await prisma.$transaction(async (tx) => {
+          const expiresAt = user.pendingExpiresAt && user.pendingExpiresAt > now ? user.pendingExpiresAt : pendingExpiresAt;
+          await tx.user.update({ where: { id: user.id }, data: { identityStatus: 'PENDING_VERIFICATION', pendingExpiresAt: user.pendingExpiresAt && user.pendingExpiresAt > now ? user.pendingExpiresAt : pendingExpiresAt } });
+          const emailChallenge = await tx.authChallenge.findFirst({ where: { userId: user.id, purpose: 'VERIFY_EMAIL', status: { in: ['CREATED', 'SENT'] }, expiresAt: { gt: now } }, orderBy: { createdAt: 'desc' } });
+          let emailChallengeId = emailChallenge?.id ?? null;
+          if (!emailChallenge) {
+            const id = createOpaqueToken().slice(0, 24); const code = createOtp();
+            await tx.authChallenge.create({ data: { id, userId: user.id, purpose: 'VERIFY_EMAIL', status: 'CREATED', identifier: user.emailNormalized, ...(config.AUTH_CHALLENGE_SECRET ? { codeHash: hashOtp(id, code, config.AUTH_CHALLENGE_SECRET) } : {}), expiresAt, resendWindowStartedAt: now } });
+            if (deliveryReady(config, 'email').configured && config.NOTIFICATION_ENCRYPTION_KEY) {
+              await queueNotification(tx, config, 'email', user.emailNormalized, 'VERIFY_EMAIL', { code }, `verify-email:${id}`, id);
+            }
+            emailChallengeId = id;
+          }
+          await tx.auditEvent.create({ data: { actorId: user.id, action: 'IDENTITY_VERIFICATION_RESUMED', entityType: 'User', entityId: user.id, ipAddress: request.ip, userAgent: request.get('User-Agent') } });
+          return { emailChallengeId };
+        }, { isolationLevel: 'Serializable' });
+        response.status(202).json({ data: {
+          status: 'PENDING_VERIFICATION',
+          emailVerificationRequired: true,
+          emailVerificationAvailable: deliveryReady(config, 'email').configured && Boolean(config.NOTIFICATION_ENCRYPTION_KEY),
+          ...challengeIds,
+        } });
+        return;
+      }
+      const roles = user.roles.map(({ role }) => role);
+      if (roles.length !== 1 || !['CLIENT', 'SELLER', 'HOST'].includes(roles[0] ?? '')) {
+        await auditLoginAttempt(prisma, request, 'LOGIN_REJECTED', 'INVALID_ROLE_ASSIGNMENT', user.id);
+        fail(response, 403, 'ROLE_CONFIGURATION_ERROR', 'This account is not configured for a workspace. Contact Talel support.'); return;
+      }
+      const now = new Date();
+      const token = createOpaqueToken();
+      const expiresAt = new Date(now.getTime() + config.SESSION_INACTIVITY_DAYS * 86_400_000);
+      const absoluteExpiresAt = new Date(now.getTime() + config.SESSION_ABSOLUTE_DAYS * 86_400_000);
+      const deviceToken = readCookie(request, 'talel_device') ?? createOpaqueToken();
+      const deviceHash = hashOpaqueToken(deviceToken);
+      await prisma.$transaction(async (tx) => {
+        const device = await tx.device.upsert({
+          where: { userId_fingerprintHash: { userId: user.id, fingerprintHash: deviceHash } },
+          create: { userId: user.id, fingerprintHash: deviceHash, label: (request.get('User-Agent') ?? '').slice(0, 120) },
+          update: { lastSeenAt: new Date(), revokedAt: null }, select: { id: true },
+        });
+        const activeDevices = await tx.device.findMany({ where: { userId: user.id, revokedAt: null }, orderBy: { lastSeenAt: 'asc' }, select: { id: true } });
+        const otherDevices = activeDevices.filter(({ id }) => id !== device.id);
+        if (otherDevices.length >= 5) {
+          const evicted = otherDevices[0]!;
+          await tx.device.update({ where: { id: evicted.id }, data: { revokedAt: now } });
+          await tx.ssoSession.updateMany({ where: { deviceId: evicted.id, revokedAt: null }, data: { revokedAt: now } });
+          await tx.session.updateMany({ where: { deviceId: evicted.id, revokedAt: null }, data: { revokedAt: now } });
+          await tx.auditEvent.create({ data: { actorId: user.id, action: 'DEVICE_SESSION_EVICTED', entityType: 'Device', entityId: evicted.id } });
+        }
+        const sso = await tx.ssoSession.create({ data: { userId: user.id, tokenHash: hashOpaqueToken(token), expiresAt, absoluteExpiresAt, deviceId: device.id }, select: { id: true } });
+        await tx.auditEvent.create({ data: { actorId: user.id, action: 'LOGIN_SUCCEEDED', entityType: 'AuthenticationAttempt', entityId: user.id, details: { result: 'SUCCESS' }, ipAddress: request.ip, userAgent: request.get('User-Agent'), correlationId: request.get('X-Correlation-Id') } });
+        await tx.auditEvent.create({ data: { actorId: user.id, action: 'SSO_SESSION_CREATED', entityType: 'SsoSession', entityId: sso.id, ipAddress: request.ip, userAgent: request.get('User-Agent'), correlationId: request.get('X-Correlation-Id') } });
+      }, { isolationLevel: 'Serializable' });
+      response.cookie('talel_device', deviceToken, { httpOnly: true, secure: config.NODE_ENV === 'production', sameSite: 'lax', path: '/api/v1', maxAge: config.SESSION_ABSOLUTE_DAYS * 86_400_000 });
+      setSsoCookie(response, token, config);
+      response.status(200).json({ data: { authenticated: true, roles } });
+    } catch {
+      fail(response, 503, 'AUTH_UNAVAILABLE', 'Sign-in is temporarily unavailable.');
+    }
+  });
+
+  router.post('/central/login/otp', ipLimiter, async (request, response) => {
+    fail(response, 410, 'LOGIN_OTP_REMOVED', 'SMS codes are not required for sign-in. Submit your email or phone and password.');
+  });
+
+  router.get('/sso/authorize', async (request, response) => {
+    const clientId = typeof request.query.client_id === 'string' ? request.query.client_id : '';
+    const redirectUri = typeof request.query.redirect_uri === 'string' ? request.query.redirect_uri : '';
+    const state = typeof request.query.state === 'string' ? request.query.state : '';
+    const codeChallenge = typeof request.query.code_challenge === 'string' ? request.query.code_challenge : '';
+    const responseType = typeof request.query.response_type === 'string' ? request.query.response_type : '';
+    const codeChallengeMethod = typeof request.query.code_challenge_method === 'string' ? request.query.code_challenge_method : '';
+    const nonce = typeof request.query.nonce === 'string' ? request.query.nonce : undefined;
+    if (!['CLIENT', 'SELLER', 'ADMIN'].includes(clientId) || !clientRedirects(config)[clientId]?.includes(redirectUri) || responseType !== 'code' || codeChallengeMethod !== 'S256' || !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge) || !/^[A-Za-z0-9_-]{16,256}$/.test(state) || !nonce || !/^[A-Za-z0-9_-]{16,256}$/.test(nonce)) {
+      fail(response, 400, 'INVALID_AUTHORIZATION_REQUEST', 'The application authorization request is invalid.'); return;
+    }
+    const prisma = db();
+    if (!prisma) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Authorization is temporarily unavailable.'); return; }
+    const ssoToken = readCookie(request, 'talel_sso');
+    const sso = ssoToken ? await prisma.ssoSession.findFirst({ where: { tokenHash: hashOpaqueToken(ssoToken), revokedAt: null, expiresAt: { gt: new Date() }, absoluteExpiresAt: { gt: new Date() }, lastActivityAt: { gt: new Date(Date.now() - config.SESSION_INACTIVITY_DAYS * 86_400_000) }, user: { isActive: true, identityStatus: 'ACTIVE' } }, include: { user: { include: { roles: true } } } }) : null;
+    if (!sso) {
+      const continueUrl = new URL(request.originalUrl, config.AUTH_APP_URL);
+      response.redirect(302, `${config.AUTH_APP_URL}/?continue=${encodeURIComponent(continueUrl.toString())}`); return;
+    }
+    const role = clientId === 'ADMIN' ? 'HOST' : clientId;
+    if (!sso.user.roles.some((item) => item.role === role)) { fail(response, 403, 'ROLE_REQUIRED', 'This account cannot access that workspace.'); return; }
+    try {
+      const code = createOpaqueToken();
+      await prisma.ssoAuthorizationCode.create({ data: {
+        codeHash: hashOpaqueToken(code), clientId: clientId as 'CLIENT' | 'SELLER' | 'ADMIN', redirectUri,
+        codeChallenge, stateHash: hashOpaqueToken(state), ...(nonce ? { nonce } : {}), ssoSessionId: sso.id,
+        expiresAt: new Date(Date.now() + 60_000),
+      } });
+      const target = new URL(redirectUri);
+      target.searchParams.set('code', code);
+      target.searchParams.set('state', state);
+      response.redirect(302, target.toString());
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Authorization is temporarily unavailable.'); }
+  });
+
+  router.post('/sso/token', async (request, response) => {
+    const parsed = exchangeInput.safeParse(request.body);
+    if (!parsed.success || !clientRedirects(config)[parsed.success ? parsed.data.client_id : '']?.includes(parsed.success ? parsed.data.redirect_uri : '')) { fail(response, 400, 'INVALID_CODE', 'The authorization code is invalid or expired.'); return; }
+    const prisma = db();
+    if (!prisma) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Authorization is temporarily unavailable.'); return; }
+    try {
+      const now = new Date();
+      const code = await prisma.ssoAuthorizationCode.findUnique({ where: { codeHash: hashOpaqueToken(parsed.data.code) }, include: { ssoSession: true } });
+      if (!code || code.consumedAt || code.expiresAt <= now || code.clientId !== parsed.data.client_id || code.redirectUri !== parsed.data.redirect_uri || code.stateHash !== hashOpaqueToken(parsed.data.state) || code.nonce !== parsed.data.nonce || !verifyPkce(parsed.data.code_verifier, code.codeChallenge) || code.ssoSession.revokedAt || code.ssoSession.expiresAt <= now || (code.ssoSession.absoluteExpiresAt && code.ssoSession.absoluteExpiresAt <= now) || code.ssoSession.lastActivityAt < new Date(now.getTime() - config.SESSION_INACTIVITY_DAYS * 86_400_000)) { fail(response, 400, 'INVALID_CODE', 'The authorization code is invalid or expired.'); return; }
+      const applicationToken = createOpaqueToken();
+      await prisma.$transaction(async (tx) => {
+        const consumed = await tx.ssoAuthorizationCode.updateMany({ where: { id: code.id, consumedAt: null, expiresAt: { gt: now } }, data: { consumedAt: now } });
+        if (!consumed.count) throw new Error('AUTHORIZATION_CODE_ALREADY_USED');
+        const absoluteExpiresAt = code.ssoSession.absoluteExpiresAt ?? new Date(code.ssoSession.createdAt.getTime() + config.SESSION_ABSOLUTE_DAYS * 86_400_000);
+        const expiresAt = new Date(Math.min(absoluteExpiresAt.getTime(), now.getTime() + config.SESSION_INACTIVITY_DAYS * 86_400_000));
+        await tx.session.create({ data: { userId: code.ssoSession.userId, tokenHash: hashOpaqueToken(applicationToken), kind: 'APPLICATION', application: parsed.data.client_id, ssoSessionId: code.ssoSessionId, expiresAt, absoluteExpiresAt, ...(code.ssoSession.deviceId ? { deviceId: code.ssoSession.deviceId } : {}) } });
+        await tx.ssoSession.update({ where: { id: code.ssoSessionId }, data: { lastActivityAt: now, expiresAt } });
+      }, { isolationLevel: 'Serializable' });
+      const cookieName = `talel_${parsed.data.client_id.toLowerCase()}_session`;
+      response.cookie(cookieName, applicationToken, { httpOnly: true, secure: config.NODE_ENV === 'production', sameSite: 'lax', path: '/api/v1', maxAge: config.SESSION_INACTIVITY_DAYS * 86_400_000 });
+      response.status(200).json({ data: { authenticated: true } });
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Authorization is temporarily unavailable.'); }
+  });
+
+  router.get('/sessions', authenticatedAccount, async (request, response) => {
+    const prisma = db(); if (!prisma) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Sessions are temporarily unavailable.'); return; }
+    try {
+      const sessions = await prisma.ssoSession.findMany({ where: { userId: request.auth!.userId }, orderBy: { createdAt: 'desc' }, take: 100, include: { device: { select: { label: true } }, appSessions: { select: { id: true, application: true, createdAt: true, lastActivityAt: true, revokedAt: true } } } });
+      const currentSsoToken = readCookie(request, 'talel_sso');
+      const currentSsoId = currentSsoToken ? sessions.find(({ tokenHash }) => tokenHash === hashOpaqueToken(currentSsoToken))?.id : undefined;
+      const appTokenHashes = new Set(['CLIENT', 'SELLER', 'ADMIN'].map((application) => readCookie(request, `talel_${application.toLowerCase()}_session`)).filter((token): token is string => Boolean(token)).map(hashOpaqueToken));
+      const currentApp = await prisma.session.findFirst({ where: { userId: request.auth!.userId, tokenHash: { in: [...appTokenHashes] }, revokedAt: null }, select: { ssoSessionId: true } });
+      const activeSsoId = currentSsoId ?? currentApp?.ssoSessionId;
+      response.status(200).json({ data: sessions.map(({ tokenHash: _secret, ...session }) => ({ ...session, current: session.id === activeSsoId })) });
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Sessions are temporarily unavailable.'); }
+  });
+
+  router.delete('/sessions/:sessionId', authenticatedAccount, async (request, response) => {
+    const prisma = db(); if (!prisma) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Sessions are temporarily unavailable.'); return; }
+    const sessionId = Array.isArray(request.params.sessionId) ? request.params.sessionId[0] : request.params.sessionId;
+    try {
+      const now = new Date();
+      const result = await prisma.$transaction(async (tx) => {
+        const app = await tx.session.findFirst({ where: { id: sessionId, userId: request.auth!.userId, revokedAt: null }, select: { id: true } });
+        if (app) { await tx.session.updateMany({ where: { id: app.id, revokedAt: null }, data: { revokedAt: now } }); return { type: 'APPLICATION', id: app.id }; }
+        const sso = await tx.ssoSession.findFirst({ where: { id: sessionId, userId: request.auth!.userId, revokedAt: null }, select: { id: true } });
+        if (!sso) return null;
+        await tx.ssoSession.updateMany({ where: { id: sso.id, revokedAt: null }, data: { revokedAt: now } });
+        await tx.session.updateMany({ where: { ssoSessionId: sso.id, revokedAt: null }, data: { revokedAt: now } });
+        return { type: 'SSO', id: sso.id };
+      });
+      if (!result) { fail(response, 404, 'SESSION_NOT_FOUND', 'Session was not found.'); return; }
+      await prisma.auditEvent.create({ data: { actorId: request.auth!.userId, action: 'SESSION_REVOKED', entityType: result.type, entityId: result.id, ipAddress: request.ip, userAgent: request.get('User-Agent') } });
+      response.status(204).end();
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'The session could not be revoked.'); }
+  });
+
+  router.post('/sessions/revoke-others', authenticatedAccount, async (request, response) => {
+    const prisma = db(); if (!prisma) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Sessions are temporarily unavailable.'); return; }
+    try {
+      const hashes = ['CLIENT', 'SELLER', 'ADMIN'].map((application) => readCookie(request, `talel_${application.toLowerCase()}_session`)).filter((token): token is string => Boolean(token)).map(hashOpaqueToken);
+      const currentApp = hashes.length ? await prisma.session.findFirst({ where: { userId: request.auth!.userId, tokenHash: { in: hashes }, revokedAt: null }, select: { ssoSessionId: true } }) : null;
+      const currentToken = readCookie(request, 'talel_sso');
+      const currentSso = currentToken ? await prisma.ssoSession.findFirst({ where: { userId: request.auth!.userId, tokenHash: hashOpaqueToken(currentToken), revokedAt: null }, select: { id: true } }) : null;
+      const keepId = currentSso?.id ?? currentApp?.ssoSessionId;
+      if (!keepId) { fail(response, 401, 'CURRENT_SESSION_REQUIRED', 'Sign in to revoke other sessions.'); return; }
+      const now = new Date();
+      const revoked = await prisma.$transaction(async (tx) => {
+        const changed = await tx.ssoSession.updateMany({ where: { userId: request.auth!.userId, id: { not: keepId }, revokedAt: null }, data: { revokedAt: now } });
+        await tx.session.updateMany({ where: { userId: request.auth!.userId, ssoSessionId: { not: keepId }, revokedAt: null }, data: { revokedAt: now } });
+        await tx.auditEvent.create({ data: { actorId: request.auth!.userId, action: 'OTHER_SESSIONS_REVOKED', entityType: 'SsoSession', entityId: keepId, ipAddress: request.ip, userAgent: request.get('User-Agent') } });
+        return changed.count;
+      });
+      response.status(200).json({ data: { revoked } });
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Other sessions could not be revoked.'); }
+  });
+
+  router.post('/account/step-up/challenge', authenticatedAccount, stepUpUserLimiter, async (request, response) => {
+    const parsed = stepUpInput.safeParse(request.body); const prisma = db();
+    if (!parsed.success) { fail(response, 400, 'VALIDATION_ERROR', 'Reauthentication details are invalid.'); return; }
+    if (!prisma || !config.AUTH_CHALLENGE_SECRET || !config.NOTIFICATION_ENCRYPTION_KEY || !deliveryReady(config, 'email').configured) { fail(response, 503, 'EMAIL_UNAVAILABLE', 'Sensitive account actions are unavailable until email is configured.'); return; }
+    try {
+      const user = await prisma.user.findUnique({ where: { id: request.auth!.userId }, include: { credential: true, roles: true } });
+      if (!user || !user.credential || !user.emailVerifiedAt || !await verifyPassword(parsed.data.password, user.credential.passwordHash)) { fail(response, 401, 'REAUTHENTICATION_FAILED', 'Password reauthentication failed.'); return; }
+      const now = new Date(); const challengeId = createOpaqueToken().slice(0, 24); const code = createOtp();
+      const actionScope = parsed.data.action;
+      await prisma.$transaction(async (tx) => {
+        await tx.authChallenge.create({ data: { id: challengeId, userId: user.id, purpose: 'SENSITIVE_ACTION', actionScope, status: 'CREATED', identifier: user.emailNormalized, codeHash: hashOtp(challengeId, code, config.AUTH_CHALLENGE_SECRET!), expiresAt: new Date(now.getTime() + 5 * 60_000), resendWindowStartedAt: now } });
+        await queueNotification(tx, config, 'email', user.emailNormalized, 'SENSITIVE_ACTION', { code }, `step-up:${challengeId}`, challengeId);
+        await tx.auditEvent.create({ data: { actorId: user.id, action: 'SENSITIVE_ACTION_CHALLENGE_ISSUED', entityType: 'AuthChallenge', entityId: challengeId, details: { action: actionScope }, ipAddress: request.ip, userAgent: request.get('User-Agent'), correlationId: request.get('X-Correlation-Id') } });
+      });
+      response.status(202).json({ data: { challengeId, expiresInSeconds: 300 } });
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Sensitive account actions are temporarily unavailable.'); }
+  });
+
+  router.post('/account/password/change', authenticatedAccount, ipLimiter, async (request, response) => {
+    const parsed = passwordChangeInput.safeParse(request.body); const prisma = db();
+    if (!parsed.success) { fail(response, 400, 'VALIDATION_ERROR', 'Password change details are invalid.'); return; }
+    if (isCommonPassword(parsed.data.newPassword)) { fail(response, 400, 'WEAK_PASSWORD', 'Choose a less common password.'); return; }
+    if (!prisma || !config.AUTH_CHALLENGE_SECRET || !config.NOTIFICATION_ENCRYPTION_KEY) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Password change is temporarily unavailable.'); return; }
+    try {
+      const now = new Date();
+      const user = await prisma.user.findUnique({ where: { id: request.auth!.userId }, include: { credential: true } });
+      const challenge = await prisma.authChallenge.findUnique({ where: { id: parsed.data.challengeId } });
+      if (!user?.credential || !challenge || challenge.userId !== user.id || challenge.purpose !== 'SENSITIVE_ACTION' || challenge.actionScope !== 'PASSWORD_CHANGE' || challenge.status !== 'SENT' || challenge.expiresAt <= now || challenge.attempts >= 5) { fail(response, 400, 'STEP_UP_INVALID', 'Fresh password and email verification are required.'); return; }
+      if (!await verifyPassword(parsed.data.currentPassword, user.credential.passwordHash)) { fail(response, 401, 'REAUTHENTICATION_FAILED', 'Password reauthentication failed.'); return; }
+      if (!challenge.codeHash || !verifyOtp(challenge.id, parsed.data.code, challenge.codeHash, config.AUTH_CHALLENGE_SECRET)) {
+        await recordChallengeFailure(prisma, challenge.id);
+        fail(response, 400, 'STEP_UP_INVALID', 'Fresh password and email verification are required.'); return;
+      }
+      const recent = await prisma.passwordHistory.findMany({ where: { userId: user.id }, orderBy: { createdAt: 'desc' }, take: 10, select: { passwordHash: true } });
+      if (await isPasswordReused(parsed.data.newPassword, [user.credential.passwordHash, ...recent.map(({ passwordHash }) => passwordHash)])) { fail(response, 400, 'PASSWORD_REUSED', 'Choose a password that has not been used recently.'); return; }
+      const passwordHash = await hashPassword(parsed.data.newPassword);
+      await prisma.$transaction(async (tx) => {
+        const consumed = await tx.authChallenge.updateMany({ where: { id: challenge.id, status: 'SENT', actionScope: 'PASSWORD_CHANGE', consumedAt: null, expiresAt: { gt: now }, attempts: { lt: 5 } }, data: { status: 'CONSUMED', consumedAt: now, verifiedAt: now } });
+        if (!consumed.count) throw new Error('STEP_UP_ALREADY_USED');
+        await tx.passwordHistory.create({ data: { userId: user.id, passwordHash: user.credential!.passwordHash } });
+        const keep = await tx.passwordHistory.findMany({ where: { userId: user.id }, orderBy: { createdAt: 'desc' }, take: 10, select: { id: true } });
+        await tx.passwordHistory.deleteMany({ where: { userId: user.id, id: { notIn: keep.map(({ id }) => id) } } });
+        await tx.userCredential.update({ where: { userId: user.id }, data: { passwordHash, changedAt: now } });
+        await tx.session.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: now } });
+        await tx.ssoSession.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: now } });
+        await tx.authChallenge.updateMany({ where: { userId: user.id, status: { in: ['CREATED', 'SENT'] } }, data: { status: 'EXPIRED' } });
+        await tx.auditEvent.create({ data: { actorId: user.id, action: 'PASSWORD_CHANGED', entityType: 'User', entityId: user.id, ipAddress: request.ip, userAgent: request.get('User-Agent') } });
+        if (user.emailVerifiedAt && deliveryReady(config, 'email').configured) await queueNotification(tx, config, 'email', user.emailNormalized, 'PASSWORD_CHANGED', { occurredAt: now.toISOString() }, `password-changed:${user.id}:${now.getTime()}`);
+      }, { isolationLevel: 'Serializable' });
+      clearAuthenticationCookies(response, config);
+      response.status(200).json({ data: { changed: true, message: 'Password updated. Sign in again with your new password.' } });
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Password change is temporarily unavailable.'); }
+  });
+
+  router.post('/account/contact-change/request', authenticatedAccount, ipLimiter, async (request, response) => {
+    const parsed = contactChangeInput.safeParse(request.body); const prisma = db();
+    if (!parsed.success) { fail(response, 400, 'VALIDATION_ERROR', 'Contact change details are invalid.'); return; }
+    if (!prisma || !config.AUTH_CHALLENGE_SECRET || !config.NOTIFICATION_ENCRYPTION_KEY) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Contact change is temporarily unavailable.'); return; }
+    const isEmail = Boolean(parsed.data.email); const channel = 'email';
+    if (!deliveryReady(config, channel).configured) { fail(response, 503, 'DELIVERY_UNAVAILABLE', 'Email contact verification is not configured.'); return; }
+    const newIdentifier = isEmail ? normalizeEmailAddress(parsed.data.email!) : normalizePhone(parsed.data.phone!);
+    if (!newIdentifier) { fail(response, 400, 'INVALID_PHONE', 'Enter a phone number in international format.'); return; }
+    try {
+      const user = await prisma.user.findUnique({ where: { id: request.auth!.userId }, include: { credential: true } });
+      const stepUp = await prisma.authChallenge.findUnique({ where: { id: parsed.data.challengeId } }); const now = new Date();
+      if (!user?.credential || !user.emailVerifiedAt || !await verifyPassword(parsed.data.password, user.credential.passwordHash) || !stepUp || stepUp.userId !== user.id || stepUp.purpose !== 'SENSITIVE_ACTION' || stepUp.actionScope !== 'CONTACT_CHANGE' || stepUp.status !== 'SENT' || stepUp.expiresAt <= now || stepUp.attempts >= 5 || !stepUp.codeHash) { fail(response, 401, 'STEP_UP_INVALID', 'Fresh password and email verification are required.'); return; }
+      if (!verifyOtp(stepUp.id, parsed.data.code, stepUp.codeHash, config.AUTH_CHALLENGE_SECRET!)) {
+        await recordChallengeFailure(prisma, stepUp.id);
+        fail(response, 401, 'STEP_UP_INVALID', 'Fresh password and email verification are required.'); return;
+      }
+      const [existing, reserved] = await Promise.all([
+        prisma.user.findFirst({ where: isEmail ? { emailNormalized: newIdentifier } : { phoneNormalized: newIdentifier }, select: { id: true } }),
+        prisma.reservedIdentifier.findFirst({ where: { normalized: newIdentifier, releaseAt: { gt: now } }, select: { id: true } }),
+      ]);
+      if (existing || reserved) { fail(response, 409, 'IDENTIFIER_UNAVAILABLE', 'That contact identifier cannot be used.'); return; }
+      const challengeId = createOpaqueToken().slice(0, 24); const code = createOtp();
+      const expiresAt = new Date(now.getTime() + 5 * 60_000);
+      await prisma.$transaction(async (tx) => {
+        const consumed = await tx.authChallenge.updateMany({ where: { id: stepUp.id, status: 'SENT', actionScope: 'CONTACT_CHANGE', consumedAt: null, expiresAt: { gt: now }, attempts: { lt: 5 } }, data: { status: 'CONSUMED', consumedAt: now, verifiedAt: now } });
+        if (!consumed.count) throw new Error('STEP_UP_ALREADY_USED');
+        await tx.authChallenge.create({ data: { id: challengeId, userId: user.id, purpose: 'CONTACT_CHANGE', actionScope: isEmail ? 'EMAIL' : 'PHONE', status: 'CREATED', identifier: newIdentifier!, codeHash: hashOtp(challengeId, code, config.AUTH_CHALLENGE_SECRET!), expiresAt, resendWindowStartedAt: now } });
+        if (isEmail) await queueNotification(tx, config, 'email', newIdentifier!, 'CONTACT_CHANGE_EMAIL', { code }, `contact-change:${challengeId}`, challengeId);
+        else await queueNotification(tx, config, 'email', user.emailNormalized, 'CONTACT_CHANGE_PHONE', { code }, `contact-change:${challengeId}`, challengeId);
+        await tx.auditEvent.create({ data: { actorId: user.id, action: 'CONTACT_CHANGE_REQUESTED', entityType: 'AuthChallenge', entityId: challengeId, details: { kind: isEmail ? 'EMAIL' : 'PHONE' }, ipAddress: request.ip, userAgent: request.get('User-Agent') } });
+      }, { isolationLevel: 'Serializable' });
+      response.status(202).json({ data: { challengeId, channel, expiresInSeconds: 300 } });
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Contact change is temporarily unavailable.'); }
+  });
+
+  router.post('/central/contact-change/verify-email', ipLimiter, async (request, response) => {
+    const parsed = accountEmailVerifyInput.safeParse(request.body); const prisma = db();
+    if (!parsed.success || !prisma) { fail(response, parsed.success ? 503 : 400, 'VERIFICATION_INVALID', 'The contact verification link is invalid.'); return; }
+    try {
+      const now = new Date();
+      const challenge = 'code' in parsed.data
+        ? await prisma.authChallenge.findUnique({ where: { id: parsed.data.challengeId } })
+        : await prisma.authChallenge.findUnique({ where: { tokenHash: hashOpaqueToken(parsed.data.token) } });
+      const codeValid = !('code' in parsed.data) || Boolean(config.AUTH_CHALLENGE_SECRET && challenge?.codeHash && verifyOtp(challenge.id, parsed.data.code, challenge.codeHash, config.AUTH_CHALLENGE_SECRET));
+      if (!challenge || challenge.purpose !== 'CONTACT_CHANGE' || challenge.actionScope !== 'EMAIL' || challenge.status !== 'SENT' || challenge.expiresAt <= now || !challenge.userId || !codeValid || ('code' in parsed.data && challenge.attempts >= 5)) {
+        if ('code' in parsed.data && challenge?.purpose === 'CONTACT_CHANGE' && challenge.actionScope === 'EMAIL' && challenge.codeHash && challenge.status === 'SENT' && challenge.attempts < 5) await recordChallengeFailure(prisma, challenge.id, now);
+        fail(response, 400, 'VERIFICATION_INVALID', 'The contact verification code or link is invalid or expired.'); return;
+      }
+      await prisma.$transaction(async (tx) => {
+        const user = await tx.user.findUnique({ where: { id: challenge.userId! } }); if (!user) throw new Error('USER_MISSING');
+        const conflict = await tx.user.findUnique({ where: { emailNormalized: challenge.identifier }, select: { id: true } });
+        if (conflict) throw new Error('IDENTIFIER_TAKEN');
+        const consumed = await tx.authChallenge.updateMany({ where: { id: challenge.id, status: 'SENT', consumedAt: null, expiresAt: { gt: now }, attempts: { lt: 5 } }, data: { status: 'CONSUMED', consumedAt: now, verifiedAt: now } });
+        if (!consumed.count) throw new Error('CHALLENGE_USED');
+        await tx.reservedIdentifier.create({ data: { kind: 'EMAIL', normalized: user.emailNormalized, ownerId: user.id, releaseAt: new Date(now.getTime() + 30 * 86_400_000) } });
+        await tx.user.update({ where: { id: user.id }, data: { email: challenge.identifier, emailNormalized: challenge.identifier, emailVerifiedAt: now } });
+        await tx.auditEvent.create({ data: { actorId: user.id, action: 'EMAIL_CHANGED', entityType: 'User', entityId: user.id, details: { priorIdentifierReserved: true }, ipAddress: request.ip } });
+        if (deliveryReady(config, 'email').configured) await queueNotification(tx, config, 'email', user.emailNormalized, 'CONTACT_CHANGED', { kind: 'EMAIL' }, `contact-change-notice:${challenge.id}`);
+      }, { isolationLevel: 'Serializable' });
+      response.status(200).json({ data: { verified: true } });
+    } catch { fail(response, 409, 'IDENTIFIER_UNAVAILABLE', 'The new email could not be activated.'); }
+  });
+
+  router.post('/central/contact-change/confirm-phone', ipLimiter, async (request, response) => {
+    const parsed = phoneContactConfirmInput.safeParse(request.body); const prisma = db();
+    if (!parsed.success || !prisma || !config.AUTH_CHALLENGE_SECRET) { fail(response, 400, 'VERIFICATION_INVALID', 'The email confirmation request is invalid.'); return; }
+    try {
+      const now = new Date(); const challenge = await prisma.authChallenge.findUnique({ where: { id: parsed.data.challengeId } });
+      if (!challenge || challenge.purpose !== 'CONTACT_CHANGE' || challenge.actionScope !== 'PHONE' || challenge.status !== 'SENT' || challenge.expiresAt <= now || challenge.attempts >= 5 || !challenge.userId || !challenge.codeHash) { fail(response, 400, 'VERIFICATION_INVALID', 'The email confirmation code is invalid or expired.'); return; }
+      if (!verifyOtp(challenge.id, parsed.data.code, challenge.codeHash, config.AUTH_CHALLENGE_SECRET)) {
+        await recordChallengeFailure(prisma, challenge.id);
+        fail(response, 400, 'VERIFICATION_INVALID', 'The email confirmation code is invalid or expired.'); return;
+      }
+      await prisma.$transaction(async (tx) => {
+        const user = await tx.user.findUnique({ where: { id: challenge.userId! } }); if (!user) throw new Error('USER_MISSING');
+        const conflict = await tx.user.findUnique({ where: { phoneNormalized: challenge.identifier }, select: { id: true } });
+        if (conflict) throw new Error('IDENTIFIER_TAKEN');
+        const consumed = await tx.authChallenge.updateMany({ where: { id: challenge.id, status: 'SENT', consumedAt: null, expiresAt: { gt: now }, attempts: { lt: 5 } }, data: { status: 'CONSUMED', consumedAt: now, verifiedAt: now } });
+        if (!consumed.count) throw new Error('CHALLENGE_USED');
+        if (user.phoneNormalized) await tx.reservedIdentifier.create({ data: { kind: 'PHONE', normalized: user.phoneNormalized, ownerId: user.id, releaseAt: new Date(now.getTime() + 30 * 86_400_000) } });
+        await tx.user.update({ where: { id: user.id }, data: { phone: challenge.identifier, phoneNormalized: null, phoneVerifiedAt: null } });
+        await tx.auditEvent.create({ data: { actorId: user.id, action: 'PHONE_CHANGED', entityType: 'User', entityId: user.id, details: { priorIdentifierReserved: true }, ipAddress: request.ip } });
+        if (deliveryReady(config, 'email').configured) await queueNotification(tx, config, 'email', user.emailNormalized, 'CONTACT_CHANGED', { kind: 'PHONE' }, `contact-change-notice:${challenge.id}`);
+      }, { isolationLevel: 'Serializable' });
+      response.status(200).json({ data: { confirmed: true } });
+    } catch { fail(response, 409, 'IDENTIFIER_UNAVAILABLE', 'The new phone contact could not be saved.'); }
+  });
+
+  router.post('/account/closure/request', authenticatedAccount, ipLimiter, async (request, response) => {
+    const parsed = closureInput.safeParse(request.body); const prisma = db();
+    if (!parsed.success) { fail(response, 400, 'VALIDATION_ERROR', 'The closure request is invalid.'); return; }
+    if (!prisma || !config.AUTH_CHALLENGE_SECRET) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Account closure is temporarily unavailable.'); return; }
+    try {
+      const now = new Date(); const user = await prisma.user.findUnique({ where: { id: request.auth!.userId }, include: { credential: true, roles: true } });
+      const challenge = await prisma.authChallenge.findUnique({ where: { id: parsed.data.challengeId } });
+      if (!user || !user.credential || !challenge || challenge.userId !== user.id || challenge.purpose !== 'SENSITIVE_ACTION' || challenge.actionScope !== 'ACCOUNT_CLOSURE' || challenge.status !== 'SENT' || challenge.expiresAt <= now || challenge.attempts >= 5) { fail(response, 400, 'STEP_UP_INVALID', 'Fresh password and email verification are required.'); return; }
+      if (!await verifyPassword(parsed.data.password, user.credential.passwordHash)) { fail(response, 401, 'REAUTHENTICATION_FAILED', 'Password reauthentication failed.'); return; }
+      if (!challenge.codeHash || !verifyOtp(challenge.id, parsed.data.code, challenge.codeHash, config.AUTH_CHALLENGE_SECRET)) {
+        await recordChallengeFailure(prisma, challenge.id);
+        fail(response, 400, 'STEP_UP_INVALID', 'Fresh password and email verification are required.'); return;
+      }
+      const role = user.roles[0]?.role;
+      if (!role || role === 'HOST') { fail(response, 403, 'CLOSURE_NOT_AVAILABLE', 'This identity cannot use this closure flow.'); return; }
+      const result = await prisma.$transaction(async (tx) => {
+        const consumed = await tx.authChallenge.updateMany({ where: { id: challenge.id, userId: user.id, purpose: 'SENSITIVE_ACTION', actionScope: 'ACCOUNT_CLOSURE', status: 'SENT', consumedAt: null, expiresAt: { gt: now }, attempts: { lt: 5 } }, data: { status: 'CONSUMED', consumedAt: now, verifiedAt: now } });
+        if (!consumed.count) throw new Error('STEP_UP_ALREADY_USED');
+        const [openSupport, activeRequests, activeOffers] = await Promise.all([
+          role === 'CLIENT' ? tx.supportCase.findMany({ where: { clientId: user.id, status: { in: ['OPEN', 'IN_PROGRESS'] } }, select: { id: true, status: true } }) : [],
+          role === 'CLIENT' ? tx.marketplaceRequest.findMany({ where: { clientId: user.id, status: { in: ['PUBLISHED', 'OFFERS_RECEIVED'] } }, select: { id: true, status: true } }) : [],
+          role === 'CLIENT'
+            ? tx.offer.findMany({ where: { request: { is: { clientId: user.id } }, OR: [
+              { status: 'PENDING' },
+              { status: 'ACCEPTED', order: { is: { status: { in: ['OFFER_ACCEPTED', 'SELLER_CONFIRMED', 'PREPARING', 'READY', 'DISPATCHED'] } } } },
+            ] }, select: { id: true, status: true } })
+            : tx.offer.findMany({ where: { sellerId: user.id, OR: [
+              { status: 'PENDING' },
+              { status: 'ACCEPTED', order: { is: { status: { in: ['OFFER_ACCEPTED', 'SELLER_CONFIRMED', 'PREPARING', 'READY', 'DISPATCHED'] } } } },
+            ] }, select: { id: true, status: true } }),
+        ]);
+        const blockers = [
+          ...activeRequests.map((item) => ({ type: 'PENDING_CLIENT_REQUEST', id: item.id, status: item.status })),
+          ...activeOffers.map((item) => ({
+            type: item.status === 'ACCEPTED'
+              ? role === 'CLIENT' ? 'ACTIVE_CLIENT_ORDER' : 'ACTIVE_SELLER_ORDER'
+              : role === 'CLIENT' ? 'PENDING_CLIENT_OFFER' : 'PENDING_SELLER_OFFER',
+            id: item.id,
+            status: item.status,
+          })),
+          ...openSupport.map((item) => ({ type: 'UNRESOLVED_SUPPORT', id: item.id, status: item.status })),
+        ];
+        const status = blockers.length ? 'BLOCKED' as const : role === 'SELLER' ? 'PENDING_HOST_REVIEW' as const : 'COMPLETED' as const;
+        const closure = await tx.accountClosureRequest.create({ data: { userId: user.id, status, reason: parsed.data.reason, blockers } });
+        if (status === 'COMPLETED') {
+          await tx.user.update({ where: { id: user.id }, data: { identityStatus: 'CLOSED', isActive: false, closedAt: now, emailReservedUntil: new Date(now.getTime() + 30 * 86_400_000), phoneReservedUntil: user.phoneNormalized ? new Date(now.getTime() + 30 * 86_400_000) : null } });
+          await tx.session.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: now } });
+          await tx.ssoSession.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: now } });
+          if (user.emailVerifiedAt && deliveryReady(config, 'email').configured && config.NOTIFICATION_ENCRYPTION_KEY) await queueNotification(tx, config, 'email', user.emailNormalized, 'ACCOUNT_CLOSED', { occurredAt: now.toISOString() }, `client-account-closed:${closure.id}`);
+        }
+        if (status === 'PENDING_HOST_REVIEW') {
+          const host = await tx.user.findFirst({ where: { roles: { some: { role: 'HOST' } }, identityStatus: 'ACTIVE' }, select: { id: true } });
+          if (host) await createInAppNotification(tx, config, { userId: host.id, type: 'SELLER_CLOSURE_REVIEW', title: 'Demande de fermeture du compte vendeur', message: 'Un vendeur a demandé la fermeture de son activité et son examen par l’administration.', link: '/admin/users' });
+        }
+        await tx.auditEvent.create({ data: { actorId: user.id, action: 'ACCOUNT_CLOSURE_REQUESTED', entityType: 'AccountClosureRequest', entityId: closure.id, details: { status, blockers }, ipAddress: request.ip, userAgent: request.get('User-Agent') } });
+        return { id: closure.id, status, blockers };
+      }, { isolationLevel: 'Serializable' });
+      if (result.status === 'COMPLETED') clearAuthenticationCookies(response, config);
+      response.status(result.status === 'PENDING_HOST_REVIEW' ? 202 : 200).json({ data: result });
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Account closure is temporarily unavailable.'); }
+  });
+
+  router.get('/host/account-closures', hostOnly, async (_request, response) => {
+    const prisma = db(); if (!prisma) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Closure requests are unavailable.'); return; }
+    try {
+      const items = await prisma.accountClosureRequest.findMany({ where: { status: 'PENDING_HOST_REVIEW' }, orderBy: { requestedAt: 'asc' }, take: 100, include: { user: { select: { id: true, email: true, sellerProfile: { select: { name: true, shopName: true } } } } } });
+      response.status(200).json({ data: items });
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Closure requests are unavailable.'); }
+  });
+
+  router.post('/host/account-closures/:requestId/review', hostOnly, async (request, response) => {
+    const parsed = z.object({ decision: z.enum(['APPROVE', 'REJECT']), reason: z.string().trim().min(1).max(1000) }).strict().safeParse(request.body);
+    const prisma = db(); if (!parsed.success) { fail(response, 400, 'VALIDATION_ERROR', 'A closure decision and reason are required.'); return; }
+    if (!prisma) { fail(response, 503, 'AUTH_UNAVAILABLE', 'Closure review is unavailable.'); return; }
+    const requestId = Array.isArray(request.params.requestId) ? request.params.requestId[0] : request.params.requestId;
+    try {
+      const now = new Date();
+      const result = await prisma.$transaction(async (tx) => {
+        const closure = await tx.accountClosureRequest.findUnique({ where: { id: requestId }, include: { user: { include: { roles: true } } } });
+        if (!closure || closure.status !== 'PENDING_HOST_REVIEW' || closure.user.identityStatus !== 'ACTIVE') return null;
+        if (parsed.data.decision === 'REJECT') {
+          await tx.accountClosureRequest.update({ where: { id: closure.id }, data: { status: 'REJECTED', reason: parsed.data.reason, reviewerId: request.auth!.userId, reviewedAt: now } });
+          await tx.auditEvent.create({ data: { actorId: request.auth!.userId, action: 'ACCOUNT_CLOSURE_REJECTED', entityType: 'AccountClosureRequest', entityId: closure.id, details: { reason: parsed.data.reason }, ipAddress: request.ip, userAgent: request.get('User-Agent'), correlationId: request.get('X-Correlation-Id') } });
+          return { status: 'REJECTED' as const };
+        }
+        const user = closure.user;
+        if (user.roles.some(({ role }) => role === 'SELLER')) {
+          const activeOffers = await tx.offer.findMany({ where: { sellerId: user.id, OR: [
+            { status: 'PENDING' },
+            { status: 'ACCEPTED', order: { is: { status: { in: ['OFFER_ACCEPTED', 'SELLER_CONFIRMED', 'PREPARING', 'READY', 'DISPATCHED'] } } } },
+          ] }, select: { id: true, status: true } });
+          const currentBlockers: ClosureBlocker[] = activeOffers.map((item) => ({ type: item.status === 'ACCEPTED' ? 'ACTIVE_SELLER_ORDER' : 'PENDING_SELLER_OFFER', id: item.id, status: item.status }));
+          if (currentBlockers.length) {
+            await tx.accountClosureRequest.update({ where: { id: closure.id }, data: { status: 'BLOCKED', blockers: currentBlockers, reason: parsed.data.reason } });
+            await tx.auditEvent.create({ data: { actorId: request.auth!.userId, action: 'SELLER_CLOSURE_BLOCKED_BY_ACTIVE_OFFERS', entityType: 'AccountClosureRequest', entityId: closure.id, details: { currentBlockers }, ipAddress: request.ip, userAgent: request.get('User-Agent'), correlationId: request.get('X-Correlation-Id') } });
+            return { status: 'BLOCKED' as const, blockers: currentBlockers, reviewRequired: true };
+          }
+          if (Array.isArray(closure.blockers) && closure.blockers.length > 0 && closureBlockersChanged(closure.blockers, currentBlockers)) {
+            await tx.accountClosureRequest.update({ where: { id: closure.id }, data: { blockers: currentBlockers } });
+            await tx.auditEvent.create({ data: { actorId: request.auth!.userId, action: 'SELLER_CLOSURE_BLOCKERS_REFRESHED', entityType: 'AccountClosureRequest', entityId: closure.id, details: { previousBlockers: closure.blockers, currentBlockers, reason: parsed.data.reason }, ipAddress: request.ip, userAgent: request.get('User-Agent'), correlationId: request.get('X-Correlation-Id') } });
+            return { status: 'PENDING_HOST_REVIEW' as const, blockers: currentBlockers, reviewRequired: true };
+          }
+        }
+        await tx.user.update({ where: { id: user.id }, data: { identityStatus: 'CLOSED', isActive: false, closedAt: now, emailReservedUntil: new Date(now.getTime() + 30 * 86_400_000), phoneReservedUntil: user.phoneNormalized ? new Date(now.getTime() + 30 * 86_400_000) : null } });
+        await tx.session.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: now } });
+        await tx.ssoSession.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: now } });
+        await tx.accountClosureRequest.update({ where: { id: closure.id }, data: { status: 'COMPLETED', reason: parsed.data.reason, reviewerId: request.auth!.userId, reviewedAt: now, completedAt: now } });
+        await createInAppNotification(tx, config, { userId: user.id, type: 'ACCOUNT_CLOSED', title: 'Fermeture de l’activité terminée', message: 'L’administration a finalisé la demande de fermeture de l’activité du vendeur.', link: null });
+        await tx.auditEvent.create({ data: { actorId: request.auth!.userId, action: 'SELLER_ACCOUNT_CLOSED', entityType: 'User', entityId: user.id, details: { requestId: closure.id, reason: parsed.data.reason, blockers: closure.blockers }, ipAddress: request.ip, userAgent: request.get('User-Agent'), correlationId: request.get('X-Correlation-Id') } });
+        return { status: 'COMPLETED' as const };
+      }, { isolationLevel: 'Serializable' });
+      if (!result) { fail(response, 404, 'CLOSURE_NOT_FOUND', 'Pending closure request was not found.'); return; }
+      response.status(200).json({ data: result });
+    } catch { fail(response, 503, 'AUTH_UNAVAILABLE', 'Closure review is unavailable.'); }
+  });
+
+  const logout: RequestHandler = async (request, response) => {
+    const rawApplication = request.query.application;
+    const parsedApplication = rawApplication === undefined ? undefined : logoutApplicationInput.safeParse(rawApplication);
+    if (parsedApplication && !parsedApplication.success) { fail(response, 400, 'VALIDATION_ERROR', 'The workspace sign-out request is invalid.'); return; }
+    const application = parsedApplication?.success ? parsedApplication.data : undefined;
+    const workspaceCookie = application ? `talel_${application.toLowerCase()}_session` : undefined;
+    const candidates = [
+      ...(workspaceCookie ? [{ kind: 'APPLICATION' as const, token: readCookie(request, workspaceCookie), application }] : []),
+      { kind: 'SSO' as const, token: readCookie(request, 'talel_sso') },
+      { kind: 'LEGACY' as const, token: readCookie(request, 'talel_session') },
+      ...(!application ? (['CLIENT', 'SELLER', 'ADMIN'] as const).map((candidateApplication) => ({
+        kind: 'APPLICATION' as const,
+        token: readCookie(request, `talel_${candidateApplication.toLowerCase()}_session`),
+        application: candidateApplication,
+      })) : []),
+    ].filter((candidate): candidate is typeof candidate & { token: string } => Boolean(candidate.token));
+    const prisma = db();
+    if (candidates.length > 0 && !prisma) {
+      fail(response, 503, 'AUTH_UNAVAILABLE', 'Sign-out is temporarily unavailable.');
+      return;
+    }
+    if (candidates.length > 0 && prisma) {
+      try {
+        const now = new Date();
+        const inactivityCutoff = new Date(now.getTime() - config.SESSION_INACTIVITY_DAYS * 86_400_000);
+        let userId: string | undefined;
+        for (const candidate of candidates) {
+          const tokenHash = hashOpaqueToken(candidate.token);
+          if (candidate.kind === 'SSO') {
+            const session = await prisma.ssoSession.findFirst({ where: {
+              tokenHash, revokedAt: null, expiresAt: { gt: now },
+              OR: [{ absoluteExpiresAt: null }, { absoluteExpiresAt: { gt: now } }],
+              lastActivityAt: { gt: inactivityCutoff },
+            }, select: { userId: true } });
+            if (session) { userId = session.userId; break; }
+          } else {
+            const session = await prisma.session.findFirst({ where: {
+              tokenHash, revokedAt: null, expiresAt: { gt: now },
+              OR: [{ absoluteExpiresAt: null }, { absoluteExpiresAt: { gt: now } }],
+              lastActivityAt: { gt: inactivityCutoff },
+              ...(candidate.kind === 'APPLICATION' && candidate.application
+                ? { kind: 'APPLICATION', application: candidate.application }
+                : {}),
+            }, select: { userId: true } });
+            if (session) { userId = session.userId; break; }
+          }
+        }
+        if (userId) await prisma.$transaction(async (tx) => {
+          const revokedApps = await tx.session.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: now } });
+          const revokedSso = await tx.ssoSession.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: now } });
+          const count = revokedApps.count + revokedSso.count;
+          if (count > 0) await tx.auditEvent.create({
+            data: {
+              actorId: userId,
+              action: 'GLOBAL_LOGOUT',
+              entityType: 'User',
+              entityId: userId,
+              details: { sessionsRevoked: count },
+              ipAddress: request.ip,
+              userAgent: request.get('User-Agent'),
+              correlationId: request.get('X-Correlation-Id'),
+            },
+          });
+        });
+      } catch {
+        fail(response, 503, 'AUTH_UNAVAILABLE', 'Sign-out is temporarily unavailable.');
+        return;
+      }
+    }
+    clearAuthenticationCookies(response, config);
+    response.status(204).end();
+  };
+  router.post('/sso/logout', logout);
+  return router;
+}

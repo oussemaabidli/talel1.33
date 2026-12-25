@@ -1,0 +1,4 @@
+-- Preserve legacy MarketplaceRequest and RequestEvent status values.
+-- Current API serializers map IN_PROGRESS and COMPLETED requests to
+-- OFFER_ACCEPTED, while the stored values and event history remain intact.
+-- ACTIVE_ORDER blocker and audit history is also retained for data integrity.

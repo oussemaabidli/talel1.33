@@ -1,0 +1,341 @@
+// ============================================
+// AutoParts Pro - Zustand Store
+// ============================================
+import { create } from 'zustand';
+import { persist } from 'zustand/middleware';
+import type {
+  UserRole, SparePartRequest, Offer, Order,
+  Notification, InventoryItem, Category,
+  ActivityLog, Client, Seller, RequestStatus, OfferStatus
+} from '../types';
+import {
+  mockRequests, mockOffers, mockOrders,
+  mockClientNotifications, mockSellerNotifications,
+  mockInventory, mockCategories, mockActivityLogs,
+  mockClient, mockSeller, mockClients, mockSellers
+} from '../data/mockData';
+
+interface AppState {
+  // Auth
+  currentRole: UserRole;
+  isAuthenticated: boolean;
+  setRole: (role: UserRole) => void;
+  login: (role: UserRole) => void;
+  logout: () => void;
+
+  // Clients & Sellers
+  clients: Client[];
+  sellers: Seller[];
+  currentClient: Client;
+  currentSeller: Seller;
+  updateClient: (client: Partial<Client>) => void;
+  updateSeller: (seller: Partial<Seller>) => void;
+  toggleUserStatus: (userId: string) => void;
+
+  // Requests
+  requests: SparePartRequest[];
+  addRequest: (request: SparePartRequest) => void;
+  updateRequest: (id: string, updates: Partial<SparePartRequest>) => void;
+  updateRequestStatus: (id: string, status: RequestStatus) => void;
+  deleteRequest: (id: string) => void;
+
+  // Offers
+  offers: Offer[];
+  addOffer: (offer: Offer) => void;
+  updateOffer: (id: string, updates: Partial<Offer>) => void;
+  updateOfferStatus: (id: string, status: OfferStatus) => void;
+  acceptOffer: (offerId: string) => void;
+  rejectOffer: (offerId: string) => void;
+
+  // Orders
+  orders: Order[];
+  addOrder: (order: Order) => void;
+  updateOrder: (id: string, updates: Partial<Order>) => void;
+
+  // Notifications
+  clientNotifications: Notification[];
+  sellerNotifications: Notification[];
+  addNotification: (notification: Notification) => void;
+  markNotificationRead: (id: string) => void;
+  markAllNotificationsRead: (role: UserRole) => void;
+  deleteNotification: (id: string) => void;
+
+  // Inventory
+  inventory: InventoryItem[];
+  addInventoryItem: (item: InventoryItem) => void;
+  updateInventoryItem: (id: string, updates: Partial<InventoryItem>) => void;
+  deleteInventoryItem: (id: string) => void;
+
+  // Categories
+  categories: Category[];
+  addCategory: (category: Category) => void;
+  updateCategory: (id: string, updates: Partial<Category>) => void;
+  deleteCategory: (id: string) => void;
+
+  // Activity Logs
+  activityLogs: ActivityLog[];
+  addActivityLog: (log: ActivityLog) => void;
+
+  // Toast
+  toasts: Array<{ id: string; type: 'success' | 'error' | 'info'; message: string }>;
+  addToast: (type: 'success' | 'error' | 'info', message: string) => void;
+  removeToast: (id: string) => void;
+}
+
+export const useStore = create<AppState>()(
+  persist(
+    (set, get) => ({
+      // ---------- Auth ----------
+      currentRole: 'client',
+      isAuthenticated: false,
+      setRole: (role) => set({ currentRole: role }),
+      login: (role) => set({ currentRole: role, isAuthenticated: true }),
+      logout: () => set({ isAuthenticated: false }),
+
+      // ---------- Users ----------
+      clients: mockClients,
+      sellers: mockSellers,
+      currentClient: mockClient,
+      currentSeller: mockSeller,
+      updateClient: (updates) => set((state) => ({
+        currentClient: { ...state.currentClient, ...updates },
+        clients: state.clients.map(c => c.id === state.currentClient.id ? { ...c, ...updates } : c)
+      })),
+      updateSeller: (updates) => set((state) => ({
+        currentSeller: { ...state.currentSeller, ...updates },
+        sellers: state.sellers.map(s => s.id === state.currentSeller.id ? { ...s, ...updates } : s)
+      })),
+      toggleUserStatus: (userId) => set((state) => ({
+        clients: state.clients.map(c => c.id === userId ? { ...c, isActive: !c.isActive } : c),
+        sellers: state.sellers.map(s => s.id === userId ? { ...s, isActive: !s.isActive } : s),
+      })),
+
+      // ---------- Requests ----------
+      requests: mockRequests,
+      addRequest: (request) => set((state) => {
+        const logs = [...state.activityLogs, {
+          id: `log-${Date.now()}`,
+          userId: request.clientId,
+          userName: request.clientName,
+          userRole: 'client' as UserRole,
+          action: 'Created Request',
+          details: `Request #${request.id} - ${request.partName} for ${request.vehicle.brand} ${request.vehicle.model} ${request.vehicle.year}`,
+          timestamp: new Date().toISOString(),
+        }];
+        return { requests: [request, ...state.requests], activityLogs: logs };
+      }),
+      updateRequest: (id, updates) => set((state) => ({
+        requests: state.requests.map(r => r.id === id ? { ...r, ...updates } : r)
+      })),
+      updateRequestStatus: (id, status) => set((state) => ({
+        requests: state.requests.map(r => r.id === id ? { ...r, status, updatedAt: new Date().toISOString() } : r)
+      })),
+      deleteRequest: (id) => set((state) => ({
+        requests: state.requests.filter(r => r.id !== id)
+      })),
+
+      // ---------- Offers ----------
+      offers: mockOffers,
+      addOffer: (offer) => set((state) => {
+        // Update request offers count
+        const requests = state.requests.map(r => {
+          if (r.id === offer.requestId) {
+            const newStatus = r.status === 'published' ? 'offers_received' : r.status;
+            return { ...r, offersCount: r.offersCount + 1, status: newStatus };
+          }
+          return r;
+        });
+
+        // Add notification for client
+        const request = state.requests.find(r => r.id === offer.requestId);
+        const notification: Notification = {
+          id: `notif-${Date.now()}`,
+          userId: request?.clientId || '',
+          type: 'offer_received',
+          title: "Nouvelle offre reçue",
+          message: `${offer.sellerShop} vous a envoyé une offre pour ${offer.partName}`,
+          link: `/client/offers/${offer.id}`,
+          isRead: false,
+          createdAt: new Date().toISOString(),
+        };
+
+        const logs = [...state.activityLogs, {
+          id: `log-${Date.now()}`,
+          userId: offer.sellerId,
+          userName: offer.sellerName,
+          userRole: 'seller' as UserRole,
+          action: 'Sent Offer',
+          details: `Offer #${offer.id} for Request #${offer.requestId}`,
+          timestamp: new Date().toISOString(),
+        }];
+
+        return {
+          offers: [offer, ...state.offers],
+          requests,
+          clientNotifications: [notification, ...state.clientNotifications],
+          activityLogs: logs
+        };
+      }),
+      updateOffer: (id, updates) => set((state) => ({
+        offers: state.offers.map(o => o.id === id ? { ...o, ...updates } : o)
+      })),
+      updateOfferStatus: (id, status) => set((state) => ({
+        offers: state.offers.map(o => o.id === id ? { ...o, status } : o)
+      })),
+
+      acceptOffer: (offerId) => {
+        const state = get();
+        const offer = state.offers.find(o => o.id === offerId);
+        if (!offer) return;
+
+        const request = state.requests.find(r => r.id === offer.requestId);
+        if (!request) return;
+
+        // Create order
+        const orderId = `ORD-${1000 + state.orders.length + 1}`;
+        const now = new Date().toISOString();
+        const newOrder: Order = {
+          id: orderId,
+          requestId: offer.requestId,
+          offerId: offer.id,
+          clientId: request.clientId,
+          clientName: request.clientName,
+          sellerId: offer.sellerId,
+          sellerName: offer.sellerName,
+          sellerShop: offer.sellerShop,
+          partName: offer.partName,
+          partBrand: offer.partBrand,
+          referenceNumber: offer.referenceNumber,
+          condition: offer.condition,
+          quantity: offer.quantity,
+          price: offer.price,
+          deliveryCost: offer.deliveryCost,
+          totalAmount: offer.price + offer.deliveryCost,
+          deliveryMethod: offer.deliveryMethod,
+          location: request.location,
+          createdAt: now,
+        };
+
+        // Seller notification
+        const sellerNotif: Notification = {
+          id: `notif-s${Date.now()}`,
+          userId: offer.sellerId,
+          type: 'offer_accepted',
+          title: "Offre acceptée !",
+          message: `Votre offre pour ${offer.partName} a été acceptée. La commande n°${orderId} a été créée.`,
+          link: `/seller/orders/${orderId}`,
+          isRead: false,
+          createdAt: now,
+        };
+
+        const log: ActivityLog = {
+          id: `log-${Date.now()}`,
+          userId: request.clientId,
+          userName: request.clientName,
+          userRole: 'client',
+          action: 'Accepted Offer',
+          details: `Offer #${offerId} accepted → Order #${orderId} created`,
+          timestamp: now,
+        };
+
+        set({
+          offers: state.offers.map(o => o.id === offerId ? { ...o, status: 'accepted' as OfferStatus } : o),
+          requests: state.requests.map(r => r.id === offer.requestId ? { ...r, status: 'offer_accepted' as RequestStatus } : r),
+          orders: [newOrder, ...state.orders],
+          sellerNotifications: [sellerNotif, ...state.sellerNotifications],
+          activityLogs: [log, ...state.activityLogs],
+        });
+      },
+
+      rejectOffer: (offerId) => set((state) => ({
+        offers: state.offers.map(o => o.id === offerId ? { ...o, status: 'rejected' as OfferStatus } : o)
+      })),
+
+      // ---------- Orders ----------
+      orders: mockOrders,
+      addOrder: (order) => set((state) => ({
+        orders: [order, ...state.orders]
+      })),
+      updateOrder: (id, updates) => set((state) => ({
+        orders: state.orders.map(o => o.id === id ? { ...o, ...updates } : o)
+      })),
+      // ---------- Notifications ----------
+      clientNotifications: mockClientNotifications,
+      sellerNotifications: mockSellerNotifications,
+      addNotification: (notification) => set((state) => {
+        if (notification.userId.startsWith('client')) {
+          return { clientNotifications: [notification, ...state.clientNotifications] };
+        }
+        return { sellerNotifications: [notification, ...state.sellerNotifications] };
+      }),
+      markNotificationRead: (id) => set((state) => ({
+        clientNotifications: state.clientNotifications.map(n => n.id === id ? { ...n, isRead: true } : n),
+        sellerNotifications: state.sellerNotifications.map(n => n.id === id ? { ...n, isRead: true } : n),
+      })),
+      markAllNotificationsRead: (role) => set((state) => {
+        if (role === 'client') {
+          return { clientNotifications: state.clientNotifications.map(n => ({ ...n, isRead: true })) };
+        }
+        return { sellerNotifications: state.sellerNotifications.map(n => ({ ...n, isRead: true })) };
+      }),
+      deleteNotification: (id) => set((state) => ({
+        clientNotifications: state.clientNotifications.filter(n => n.id !== id),
+        sellerNotifications: state.sellerNotifications.filter(n => n.id !== id),
+      })),
+
+      // ---------- Inventory ----------
+      inventory: mockInventory,
+      addInventoryItem: (item) => set((state) => ({
+        inventory: [item, ...state.inventory]
+      })),
+      updateInventoryItem: (id, updates) => set((state) => ({
+        inventory: state.inventory.map(i => i.id === id ? { ...i, ...updates, updatedAt: new Date().toISOString() } : i)
+      })),
+      deleteInventoryItem: (id) => set((state) => ({
+        inventory: state.inventory.filter(i => i.id !== id)
+      })),
+
+      // ---------- Categories ----------
+      categories: mockCategories,
+      addCategory: (category) => set((state) => ({
+        categories: [...state.categories, category]
+      })),
+      updateCategory: (id, updates) => set((state) => ({
+        categories: state.categories.map(c => c.id === id ? { ...c, ...updates } : c)
+      })),
+      deleteCategory: (id) => set((state) => ({
+        categories: state.categories.filter(c => c.id !== id)
+      })),
+
+      // ---------- Activity Logs ----------
+      activityLogs: mockActivityLogs,
+      addActivityLog: (log) => set((state) => ({
+        activityLogs: [log, ...state.activityLogs]
+      })),
+
+      // ---------- Toast ----------
+      toasts: [],
+      addToast: (type, message) => {
+        const id = `toast-${Date.now()}`;
+        set((state) => ({
+          toasts: [...state.toasts, { id, type, message }]
+        }));
+        setTimeout(() => {
+          set((state) => ({
+            toasts: state.toasts.filter(t => t.id !== id)
+          }));
+        }, 4000);
+      },
+      removeToast: (id) => set((state) => ({
+        toasts: state.toasts.filter(t => t.id !== id)
+      })),
+    }),
+    {
+      name: 'autoparts-pro-store',
+      version: 2,
+      migrate: () => ({} as AppState),
+      partialize: (state) => ({ currentRole: state.currentRole, isAuthenticated: false }),
+    }
+  )
+);
+
